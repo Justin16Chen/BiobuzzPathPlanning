@@ -1,0 +1,77 @@
+{
+  "_units": "inches, seconds, degrees. Field origin is the bottom-left corner, x right, y up.",
+
+  "field": {
+    "size": 144.0,
+    "walls": [
+      {"x": 48.27, "y": 72.0, "length": 38.95, "thickness": 2.0, "orientation": "y"},
+      {"x": 95.73, "y": 72.0, "length": 38.95, "thickness": 2.0, "orientation": "y"}
+    ]
+  },
+
+  "robot": {
+    "length": 18.0,
+    "width": 18.0,
+    "_speed_table": "max speed vs dot(direction of travel, direction from robot centre to collector). 1 = forward, 0 = pure strafe, -1 = reverse. Linearly interpolated.",
+    "speed_table": {"dot": [-1.0, 0.0, 1.0], "speed": [60.0, 40.0, 60.0]},
+    "_accel_table": "max acceleration (shared by speeding up, braking and cornering) vs the same dot product.",
+    "accel_table": {"dot": [-1.0, 0.0, 1.0], "accel": [80.0, 60.0, 80.0]},
+    "max_spin_deg_s": 270.0,
+    "spin_accel_deg_s2": 720.0,
+    "intake_angle_deg": 60.0,
+    "capacity": 4
+  },
+
+  "ball": {
+    "radius": 2.5,
+    "wall_restitution": 0.6,
+    "robot_restitution": 0.4
+  },
+
+  "scenario": {
+    "start": {"x": 20.0, "y": 20.0, "heading_deg": 45.0},
+    "target": {"x": 124.0, "y": 124.0},
+    "max_time": 9.0,
+    "held": 0,
+    "_balls": "Explicit list of {x, y, vx, vy}. If empty, balls are generated from 'random'.",
+    "balls": [],
+    "random": {"seed": 1, "count": 7, "moving_fraction": 0.3, "max_ball_speed": 25.0}
+  },
+
+  "planner": {
+    "strategy": "enumerate",
+    "grid_size": 3.0,
+    "wall_margin": 1.5,
+    "model_decel": 12.0,
+    "confidence_length": 40.0,
+    "confidence_resolution": 0.05,
+    "overdrive": 3.0,
+    "intake_angle_margin_deg": 10.0,
+    "intake_edge_margin": 2.0,
+    "commit_distance": 24.0,
+    "switch_margin_time": 0.4,
+    "max_detour_time": 0.6,
+    "knock_clearance": 1.5,
+    "cusp_angle_deg": 100.0,
+    "handle_fraction": 0.33,
+    "heading_settle_dist": 10.0,
+    "heading_ramp_dist": 6.0,
+    "sample_spacing": 2.0,
+    "eval_top": 10,
+    "refine_top": 2,
+    "refine_rounds": 3,
+    "refine_angle_step_deg": 20.0,
+    "refine_handle_step": 0.3,
+    "refine_heading_step_deg": 20.0,
+    "target_spacing": 6.0,
+    "coarse_time_slack": 1.2,
+    "deadline_margin": 0.2
+  },
+
+  "sim": {
+    "dt": 0.02,
+    "true_decel": 15.0,
+    "replan_period": 0.3,
+    "knock_cooldown": 0.5
+  }
+}

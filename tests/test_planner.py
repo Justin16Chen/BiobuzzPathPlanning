@@ -1,0 +1,302 @@
+import math
+
+import numpy as np
+import pytest
+
+from biobuzz.planner import BallObs, FrozenLeg, Planner, RobotState, Samples
+
+OPEN = []          # no walls
+
+
+def state(x, y, heading_deg=0.0, vel=(0.0, 0.0)):
+    return RobotState(np.array([x, y], float), math.radians(heading_deg), np.array(vel, float))
+
+
+def ball(i, x, y, vx=0.0, vy=0.0):
+    return BallObs(i, np.array([x, y], float), np.array([vx, vy], float))
+
+
+def no_wall_contact(planner, plan):
+    return not planner.body_hits_wall(plan.samples.xy, plan.samples.heading).any()
+
+
+def test_no_balls_goes_to_target(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(120, 72)))
+    res = pl.plan(state(30, 72), [], 0, 10.0)
+    assert res.plan.order == () and res.plan.valid
+    assert np.allclose(res.plan.samples.xy[-1], [120, 72])
+    assert res.plan.samples.v[-1] == 0            # stops at the target
+
+
+def test_single_ball_ahead_is_collected(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(120, 72)))
+    res = pl.plan(state(30, 72), [ball(0, 70, 72)], 0, 10.0)
+    p = res.plan
+    assert p.valid and [c[0] for c in p.collected] == [0]
+    assert p.conf == pytest.approx(1.0)
+    assert not p.knocked
+
+
+def test_collects_up_to_capacity_only(make_cfg):
+    cfg = make_cfg(walls=OPEN, target=(130, 72))
+    pl = Planner(cfg)
+    balls = [ball(i, 40 + 14 * i, 72) for i in range(6)]
+    res = pl.plan(state(20, 72), balls, 0, 20.0)
+    assert len(res.plan.collected) == cfg.robot.capacity
+    # already holding 3: only one more
+    res = pl.plan(state(20, 72), balls, 3, 20.0)
+    assert len(res.plan.collected) == 1
+    # full: nothing is planned and anything touched is a knock
+    res = pl.plan(state(20, 72), balls[:1], 4, 20.0)
+    assert res.plan.order == () and not res.plan.collected
+
+
+def test_deadline_drops_far_ball(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(120, 72)))
+    far = [ball(0, 30, 125)]
+    slow = pl.plan(state(30, 30), far, 0, 20.0)
+    assert slow.plan.order == (0,)
+    fast = pl.plan(state(30, 30), far, 0, slow.plan.total_time - 0.5)
+    assert fast.plan.order == () and fast.plan.valid and not fast.plan.late
+    assert fast.plan.total_time <= slow.plan.total_time - 0.5
+
+
+def test_every_plan_fits_the_time_left(make_cfg):
+    pl = Planner(make_cfg(target=(124, 124)))
+    rng = np.random.default_rng(5)
+    balls = [ball(i, *rng.uniform(20, 124, 2)) for i in range(6)]
+    for limit in (3.5, 5.0, 8.0):
+        res = pl.plan(state(20, 20, 45), balls, 0, limit)
+        assert res.plan.valid
+        assert res.plan.total_time <= limit or res.plan.late
+
+
+def test_impossible_deadline_still_heads_for_target(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(120, 72)))
+    res = pl.plan(state(30, 72), [ball(0, 70, 100)], 0, 0.5)
+    assert res.plan.order == () and res.plan.late
+    assert np.allclose(res.plan.samples.xy[-1], [120, 72])
+
+
+def test_stationary_ball_preferred_over_moving(make_cfg):
+    # same distance either side of the robot; room for only one ball
+    cfg = make_cfg(walls=OPEN, start=(72, 30, 90), target=(72, 120), **{"robot.capacity": 1})
+    pl = Planner(cfg)
+    balls = [ball(0, 42, 60), ball(1, 102, 60, 0.0, 12.0)]
+    res = pl.plan(state(72, 30, 90), balls, 0, 15.0)
+    assert res.plan.order == (0,)
+    # and the mirror image, to be sure it is not just a left/right preference
+    balls = [ball(0, 42, 60, 0.0, 12.0), ball(1, 102, 60)]
+    res = pl.plan(state(72, 30, 90), balls, 0, 15.0)
+    assert res.plan.order == (1,)
+
+
+def test_moving_ball_is_met_where_it_will_be(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(120, 110), **{"planner.model_decel": 0.0}))
+    res = pl.plan(state(30, 40), [ball(0, 70, 40, 0.0, 15.0)], 0, 15.0)
+    p = res.plan
+    assert p.valid and [c[0] for c in p.collected] == [0]
+    t_hit = p.collected[0][1]
+    # at pickup time the ball has moved up from y = 40
+    assert res.ctx.tracks[0].at(t_hit)[1] == pytest.approx(40 + 15 * t_hit, abs=0.5)
+    assert 0 < p.conf < 1.0
+
+
+def test_wall_between_robot_and_ball(make_cfg):
+    wall = [{"x": 72, "y": 72, "length": 60, "thickness": 2, "orientation": "y"}]
+    pl = Planner(make_cfg(walls=wall, target=(120, 120)))
+    res = pl.plan(state(30, 72), [ball(0, 112, 72)], 0, 15.0)
+    p = res.plan
+    assert p.valid and [c[0] for c in p.collected] == [0]
+    assert no_wall_contact(pl, p)
+    assert len(p.curves) > 2                       # went round, not through
+
+
+def test_ball_against_the_field_edge(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(120, 72)))
+    res = pl.plan(state(72, 72, 90), [ball(0, 72, 141)], 0, 15.0)
+    p = res.plan
+    assert p.valid and [c[0] for c in p.collected] == [0]
+    assert no_wall_contact(pl, p)
+
+
+def test_knocked_ball_cannot_be_collected_later(make_cfg):
+    cfg = make_cfg(walls=OPEN, target=(130, 72))
+    pl = Planner(cfg)
+    # ball 1 sits just beside the straight run to ball 0: the robot's side clips it
+    balls = [ball(0, 110, 72), ball(1, 70, 82.5)]
+    ctx = pl.make_context(state(30, 72), balls, 0, 20.0)
+    plan = pl.evaluate(ctx, (0, 1), mode="straight", avoid=False)
+    assert 1 in {b for b, _, _ in plan.knocked}
+    assert not plan.valid and plan.reason == "knocks ball 1"
+    # taking ball 1 first is fine
+    assert pl.evaluate(ctx, (1, 0)).valid
+
+
+def test_curves_round_a_ball_it_would_knock(make_cfg):
+    cfg = make_cfg(walls=OPEN, target=(130, 72))
+    pl = Planner(cfg)
+    balls = [ball(0, 110, 72), ball(1, 70, 82.5)]
+    ctx = pl.make_context(state(30, 72), balls, 0, 20.0)
+    direct = pl.evaluate(ctx, (0,), mode="straight", avoid=False)
+    assert 1 in {b for b, _, _ in direct.knocked}
+    avoided = pl.evaluate(ctx, (0,), mode="straight", avoid=True)
+    assert avoided.valid and not avoided.knocked
+    assert avoided.total_time <= direct.total_time + cfg.planner.max_detour_time + 1e-6
+
+
+def test_ball_on_the_way_is_picked_up_too(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(130, 72)))
+    balls = [ball(0, 110, 72), ball(1, 70, 72)]
+    ctx = pl.make_context(state(30, 72), balls, 0, 20.0)
+    plan = pl.evaluate(ctx, (0,))
+    assert plan.valid and [c[0] for c in plan.collected] == [1, 0]
+    assert plan.conf == pytest.approx(2.0)
+
+
+def test_refinement_never_makes_it_worse(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(120, 120)))
+    balls = [ball(0, 60, 40), ball(1, 100, 60), ball(2, 70, 100)]
+    ctx = pl.make_context(state(20, 20, 45), balls, 0, 20.0)
+    base = pl.evaluate(ctx, (0, 1, 2))
+    refined = pl.refine(ctx, base)
+    assert base.valid and refined.valid
+    assert refined.total_time <= base.total_time + 1e-9
+    assert refined.trace                       # steps recorded for the grid view
+
+
+def test_intake_angle_respected_at_pickup(make_cfg):
+    cfg = make_cfg(walls=OPEN, target=(120, 120))
+    pl = Planner(cfg)
+    balls = [ball(0, 60, 40), ball(1, 100, 60), ball(2, 70, 100)]
+    res = pl.plan(state(20, 20, 45), balls, 0, 20.0)
+    sm = res.plan.samples
+    for _, t_hit, _ in res.plan.collected:
+        i = int(np.searchsorted(sm.t, t_hit))
+        travel = math.atan2(sm.tangent[i, 1], sm.tangent[i, 0])
+        off = abs((sm.heading[i] - travel + math.pi) % (2 * math.pi) - math.pi)
+        assert off <= cfg.robot.intake_angle + 1e-6
+
+
+def test_pickups_have_margin_to_the_real_limits(make_cfg):
+    # The planner must not count on a ball that only just catches the corner of
+    # the collector, is right at the intake angle, or arrives mid-spin.
+    cfg = make_cfg(target=(124, 124))
+    pl = Planner(cfg)
+    rng = np.random.default_rng(11)
+    half_w = cfg.robot.width / 2
+    checked = 0
+    for _ in range(6):
+        balls = [ball(i, *rng.uniform(20, 124, 2)) for i in range(5)]
+        balls = [b for b in balls if not pl.grid.is_blocked_point(b.pos)]
+        res = pl.plan(state(20, 20, 45), balls, 0, 12.0)
+        sm = res.plan.samples
+        for bid, t_hit, _ in res.plan.collected:
+            i = int(np.argmin(np.abs(sm.t - t_hit)))
+            bp = res.ctx.tracks[bid].at(t_hit)
+            dx, dy = bp - sm.xy[i]
+            lateral = -math.sin(sm.heading[i]) * dx + math.cos(sm.heading[i]) * dy
+            assert abs(lateral) <= half_w - cfg.planner.intake_edge_margin + 1e-6
+            travel = math.atan2(sm.tangent[i, 1], sm.tangent[i, 0])
+            off = abs((sm.heading[i] - travel + math.pi) % (2 * math.pi) - math.pi)
+            assert off <= cfg.robot.intake_angle - cfg.planner.intake_angle_margin + 1e-6
+            checked += 1
+    assert checked >= 6
+
+
+def test_export_targets_keyed_by_t(make_cfg):
+    cfg = make_cfg(target=(124, 124))
+    pl = Planner(cfg)
+    balls = [ball(0, 70, 30), ball(1, 120, 90)]
+    plan = pl.plan(state(20, 20, 45), balls, 0, 20.0).plan
+    out = plan.export(cfg.planner.target_spacing)
+    assert len(out["curves"]) == len(plan.curves)
+    sm = plan.samples
+    for ci, c in enumerate(out["curves"]):
+        assert len(c["control_points"]) == 4
+        ts = [t for t, _ in c["velocity_targets"]]
+        assert ts == sorted(ts) and ts[0] == 0.0 and ts[-1] == 1.0
+        assert [t for t, _ in c["heading_targets_deg"]] == ts
+        assert all(v >= 0 for _, v in c["velocity_targets"])
+        # interpolating the heading targets by t reproduces the planned heading
+        idx = np.flatnonzero(sm.curve_idx == ci)
+        want = np.degrees(sm.heading[idx])
+        got = np.interp(sm.curve_t[idx], ts, [h for _, h in c["heading_targets_deg"]])
+        assert np.max(np.abs(got - want)) < 6.0
+    assert out["curves"][-1]["velocity_targets"][-1][1] == 0.0      # stops at the target
+
+
+def test_frozen_leg_is_kept_exactly(make_cfg):
+    cfg = make_cfg(walls=OPEN, target=(130, 72))
+    pl = Planner(cfg)
+    balls = [ball(0, 70, 72), ball(1, 100, 100)]
+    first = pl.plan(state(30, 72), balls, 0, 20.0).plan
+    assert first.order[0] == 0
+    sm = first.samples
+    keep = np.flatnonzero(sm.leg_idx == 0)
+    frozen = FrozenLeg(ball_id=0, curves=[c for c, leg in zip(first.curves, first.curve_leg) if leg == 0],
+                       samples=Samples(xy=sm.xy[keep], tangent=sm.tangent[keep], heading=sm.heading[keep],
+                                       v=sm.v[keep], t=sm.t[keep], s=sm.s[keep],
+                                       curve_idx=sm.curve_idx[keep], curve_t=sm.curve_t[keep],
+                                       leg_idx=sm.leg_idx[keep]))
+    res = pl.plan(state(30, 72), balls, 0, 20.0, prev=first, frozen=frozen)
+    p = res.plan
+    assert p.order[0] == 0 and p.valid
+    n = len(keep)
+    assert np.allclose(p.samples.xy[:n], sm.xy[keep])
+    assert np.allclose(p.samples.t[:n], sm.t[keep])
+    assert np.all(np.diff(p.samples.t) >= -1e-9)
+    assert 1 in p.order                         # still plans what comes after
+
+
+def test_greedy_takes_one_ball_at_a_time(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(130, 72), **{"planner.strategy": "greedy"}))
+    balls = [ball(0, 60, 72), ball(1, 90, 90), ball(2, 100, 50)]
+    res = pl.plan(state(30, 72), balls, 0, 20.0)
+    assert len(res.plan.order) == 1
+
+
+def test_rows_for_the_chart(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(130, 72)))
+    balls = [ball(0, 60, 72), ball(1, 90, 90), ball(2, 100, 50)]
+    res = pl.plan(state(30, 72), balls, 0, 20.0)
+    assert sum(r["status"].startswith("chosen") for r in res.rows) == 1
+    assert res.rows[0]["status"].startswith("chosen")
+    for r in res.rows:
+        if r["plan"] is not None and r["plan"].samples is not None:
+            assert sum(r["leg_times"]) == pytest.approx(r["time"], abs=1e-6)
+    assert res.n_orders == 1 + 3 + 6 + 6
+
+
+def test_refinement_grid_shape(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(130, 72)))
+    res = pl.plan(state(30, 72), [ball(0, 70, 90)], 0, 20.0)
+    angles, handles, grid = pl.refinement_grid(res.ctx, res.plan, 0, n_angle=5, n_handle=3)
+    assert grid.shape == (3, 5)
+    assert np.nanmin(grid) >= res.plan.total_time - 0.25
+
+
+def test_spinning_onto_a_ball_beside_the_robot_is_seen_as_a_knock(make_cfg):
+    # The ball sits just off the robot's side. Turning on the spot to face it
+    # swings a corner through it, so any plan that claims to collect it must
+    # not involve the body touching it first.
+    cfg = make_cfg(walls=[], target=(120, 72))
+    pl = Planner(cfg)
+    res = pl.plan(state(60, 72, 0), [ball(0, 60.5, 72 - 14.5)], 0, 12.0)
+    p = res.plan
+    sm = p.samples
+    # replay the plan finely and find the first touch ourselves
+    first = None
+    for tau in np.arange(0.0, p.total_time, 0.005):
+        st = sm.state_at(tau)
+        dx, dy = np.array([60.5, 57.5]) - st.pos
+        rx = math.cos(st.heading) * dx + math.sin(st.heading) * dy
+        ry = -math.sin(st.heading) * dx + math.cos(st.heading) * dy
+        if max(abs(rx) - 9, 0) ** 2 + max(abs(ry) - 9, 0) ** 2 <= 2.5 ** 2:
+            first = (rx, ry)
+            break
+    if p.collected:
+        assert first is not None
+        assert first[0] >= 9 - 1e-6 and abs(first[1]) <= 9      # first touch is on the front face
+    else:
+        assert p.order == ()

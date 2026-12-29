@@ -1,0 +1,403 @@
+"""Animated viewer with the cost views used for tuning.
+
+    python -m biobuzz.viewer config/default.json
+    python -m biobuzz.viewer config/default.json --save frame.png --at 2.0
+    python -m biobuzz.viewer config/default.json --grid grid.png --at 0.5
+
+Window layout: the field on the left, the ranked candidate orders top right,
+the speed profile with its caps bottom right.
+
+Keys:
+    space   pause / resume            right   step once while paused
+    r       restart the scenario      l       reload the JSON and replan this moment
+    g       refinement grid for the next ball (new window)
+    m       toggle the travel-time map
+    e       write the current plan to plan_export.json
+Click a row in the candidate chart to draw that candidate's path on the field.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+
+import numpy as np
+
+from . import config
+from . import geometry as geo
+from .planner import Planner
+from .sim import World
+
+# Reference palette (light surface). Text always uses the text inks.
+INK = "#191919"
+INK2 = "#666666"
+GRID = "#e4e4e4"
+WALL = "#444444"
+BLUE, ORANGE, AQUA, YELLOW, MAGENTA = "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"
+LEG_RAMP = ["#84b9f3", "#519ced", "#257de0", "#1b64be", "#0f4a96", "#0e3d7e"]   # one hue, light to dark
+REJECTED = "#cfcfcf"
+SEQ_STEPS = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"]
+
+
+def _seq_cmap():
+    from matplotlib.colors import LinearSegmentedColormap
+    cmap = LinearSegmentedColormap.from_list("seq_blue", SEQ_STEPS)
+    cmap.set_bad("#efefef")
+    return cmap
+
+
+def _style(ax, title: str) -> None:
+    ax.set_title(title, loc="left", fontsize=10, color=INK)
+    ax.tick_params(colors=INK2, labelsize=8)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(GRID)
+
+
+def order_label(order) -> str:
+    return " → ".join([str(b) for b in order] + ["T"])
+
+
+# --------------------------------------------------------------------------
+# field
+# --------------------------------------------------------------------------
+def draw_field(ax, world: World, overlay=None, show_map: bool = False) -> None:
+    from matplotlib.patches import Circle, Polygon, Rectangle
+    cfg = world.cfg
+    size = cfg.field.size
+    grid = world.planner.grid
+    ax.clear()
+    ax.set_xlim(0, size)
+    ax.set_ylim(0, size)
+    ax.set_aspect("equal")
+    ax.set_xticks(np.arange(0, size + 1, 24))
+    ax.set_yticks(np.arange(0, size + 1, 24))
+    ax.tick_params(colors=INK2, labelsize=8)
+    for sp in ax.spines.values():
+        sp.set_color(INK2)
+
+    if show_map:
+        dist = grid.distance_map(world.robot.pos) / cfg.robot.forward_speed
+        dist = np.where(np.isfinite(dist), dist, np.nan)
+        ax.imshow(dist, origin="lower", extent=(0, grid.n * grid.cell, 0, grid.n * grid.cell),
+                  cmap=_seq_cmap(), alpha=0.85, zorder=0)
+    else:
+        shade = np.where(grid.blocked, 1.0, np.nan)
+        ax.imshow(shade, origin="lower", extent=(0, grid.n * grid.cell, 0, grid.n * grid.cell),
+                  cmap="Greys", vmin=0, vmax=6, zorder=0)
+
+    for xmin, ymin, xmax, ymax in world.rects:
+        ax.add_patch(Rectangle((xmin, ymin), xmax - xmin, ymax - ymin, color=WALL, zorder=3))
+
+    target = world.planner.target
+    ax.plot(*target, marker="*", ms=16, color=INK, zorder=4, linestyle="none")
+    ax.annotate("target", target, xytext=(8, 8), textcoords="offset points", fontsize=8, color=INK)
+
+    trail = np.array(world.trail)
+    ax.plot(trail[:, 0], trail[:, 1], color=INK2, lw=1, zorder=2)
+
+    plan = world.plan
+    planned = {}
+    if plan is not None and plan.samples is not None:
+        tau = world.t - world.plan_t0
+        sm = plan.samples
+        ahead = sm.t >= tau
+        ax.plot(sm.xy[ahead, 0], sm.xy[ahead, 1], color=BLUE, lw=2, zorder=5)
+        planned = {b: (i + 1, c) for i, (b, _, c) in enumerate(plan.collected)}
+    if overlay is not None and overlay.samples is not None:
+        ax.plot(overlay.samples.xy[:, 0], overlay.samples.xy[:, 1], color=AQUA, lw=2, ls="--", zorder=6)
+
+    r = cfg.ball.radius
+    for b in world.balls:
+        if b.state == "collected":
+            ax.add_patch(Circle(b.pos, r, facecolor="none", edgecolor=REJECTED, lw=1, zorder=4))
+            continue
+        knocked = b.knocks > 0
+        ax.add_patch(Circle(b.pos, r, facecolor="white" if knocked else ORANGE,
+                            edgecolor=INK if b.id in planned else ORANGE,
+                            lw=2 if b.id in planned else 1.5, hatch="xxx" if knocked else None, zorder=7))
+        speed = float(np.hypot(*b.vel))
+        if speed > 0.5:
+            ax.annotate("", xy=b.pos + b.vel * 0.5, xytext=b.pos,
+                        arrowprops=dict(arrowstyle="->", color=INK2, lw=1), zorder=7)
+        label = str(b.id)
+        if b.id in planned:
+            label += f"  #{planned[b.id][0]}  conf {planned[b.id][1]:.2f}"
+        ax.annotate(label, b.pos, xytext=(5, 5), textcoords="offset points", fontsize=8, color=INK, zorder=9)
+
+    corners = geo.robot_corners(world.robot.pos, world.robot.heading, cfg.robot.length, cfg.robot.width)
+    ax.add_patch(Polygon(corners, closed=True, facecolor=BLUE, alpha=0.25, edgecolor=BLUE, lw=1.5, zorder=8))
+    ax.plot(corners[:2, 0], corners[:2, 1], color=INK, lw=4, solid_capstyle="butt", zorder=9)  # the collector
+
+    left = cfg.scenario.max_time - world.t
+    bits = [f"t = {world.t:.2f} s", f"time left {left:.2f} s", f"held {world.held}/{cfg.robot.capacity}"]
+    if world.result is not None:
+        bits.append(f"plan {world.result.compute_ms:.0f} ms")
+        bits.append("order " + order_label(plan.order))
+        if world.committed:
+            bits.append("committed")
+    if world.finished:
+        bits.append("FINISHED" if world.reached_target else "TIMED OUT")
+    ax.set_title("    ".join(bits), loc="left", fontsize=10, color=INK)
+    note = ("orange = ball (arrow = velocity, hatched = was knocked, dark ring = in the plan)    "
+            "blue = robot and planned path, thick edge = collector")
+    if show_map:
+        note = "travel-time map: darker = longer to reach from the robot    " + note
+    ax.set_xlabel(note, fontsize=7, color=INK2)
+
+
+# --------------------------------------------------------------------------
+# ranked plan chart
+# --------------------------------------------------------------------------
+def draw_rows(ax, world: World, selected: int | None = None) -> list:
+    """Stacked bar per candidate order (one block per leg). Returns the rows so
+    a click can be mapped back to a candidate."""
+    ax.clear()
+    _style(ax, "Candidate orders (best first); each block is one leg")
+    res = world.result
+    if res is None or not res.rows:
+        return []
+    rows = res.rows
+    time_left = world.cfg.scenario.max_time - world.plan_t0
+    xmax = max(time_left * 1.15, max(sum(r["leg_times"]) for r in rows) * 1.02, 1.0)
+    for i, row in enumerate(rows):
+        y = -i
+        left = 0.0
+        ok = row["valid"] is True
+        for j, w in enumerate(row["leg_times"]):
+            colour = LEG_RAMP[min(j, len(LEG_RAMP) - 1)] if ok else REJECTED
+            ax.barh(y, w, left=left, height=0.62, color=colour, edgecolor="white", linewidth=2)
+            left += w
+        text = f"conf {row['conf']:.2f}   {row['time']:.2f} s   {row['status']}"
+        ax.text(xmax * 1.03, y, text, va="center", ha="left", fontsize=7,
+                color=INK if row["status"].startswith("chosen") else INK2,
+                fontweight="bold" if row["status"].startswith("chosen") else "normal")
+        if selected == i:
+            ax.plot([0, 0], [y - 0.4, y + 0.4], color=AQUA, lw=5, solid_capstyle="butt")
+    ax.axvline(time_left, color=INK, lw=1.2, ls="--")
+    ax.text(time_left, 0.75, "time left", fontsize=7, color=INK, ha="center", va="bottom")
+    ax.set_yticks([-i for i in range(len(rows))], [order_label(r["order"]) for r in rows], fontsize=7)
+    ax.set_ylim(-len(rows) + 0.3, 1.3)
+    ax.set_xlim(0, xmax * 1.6)
+    ax.set_xlabel("seconds from the moment of planning (grey = rejected or only estimated)", fontsize=7, color=INK2)
+    return rows
+
+
+# --------------------------------------------------------------------------
+# speed profile
+# --------------------------------------------------------------------------
+def draw_profile(ax, world: World) -> None:
+    ax.clear()
+    _style(ax, "Planned speed and what limits it")
+    plan = world.plan
+    if plan is None or plan.samples is None or plan.caps is None:
+        return
+    sm = plan.samples
+    top = float(np.max(world.cfg.robot.speed_val)) * 1.25
+    series = [("direction table", "direction", ORANGE), ("spin", "spin", AQUA),
+              ("cornering", "corner", YELLOW), ("spin accel", "spin_accel", MAGENTA)]
+    for name, key, colour in series:
+        ax.plot(sm.s, np.minimum(plan.caps[key], top * 2), color=colour, lw=1.3, label=name + " cap")
+    ax.plot(sm.s, sm.v, color=BLUE, lw=2.5, label="planned speed")
+    tau = world.t - world.plan_t0
+    ax.axvline(float(np.interp(tau, sm.t, sm.s)), color=INK, lw=1, ls=":")
+    for t_end in plan.leg_end_time[:-1]:
+        ax.axvline(float(np.interp(t_end, sm.t, sm.s)), color=GRID, lw=1)
+    ax.set_ylim(0, top * 1.3)   # headroom for the legend
+    ax.set_xlim(float(sm.s[0]), float(sm.s[-1]) if sm.s[-1] > sm.s[0] else 1.0)
+    ax.set_xlabel("distance along the path (in); dotted = robot now, grey = pickups", fontsize=7, color=INK2)
+    ax.set_ylabel("in/s", fontsize=8, color=INK2)
+    ax.grid(axis="y", color=GRID, lw=0.6)
+    ax.legend(fontsize=7, ncol=3, frameon=False, loc="upper center", bbox_to_anchor=(0.5, 1.0))
+
+
+# --------------------------------------------------------------------------
+# refinement grid
+# --------------------------------------------------------------------------
+def draw_refinement_grid(fig, world: World):
+    """Pixel grid of total plan time over approach angle x handle length for
+    the next ball in the plan."""
+    res = world.result
+    fig.clear()
+    ax = fig.add_subplot(111)
+    if res is None:
+        return None
+    plan = res.plan
+    balls = [b for b in plan.order if b in res.ctx.tracks]
+    if not balls:
+        ax.text(0.5, 0.5, "No ball left to tune in the current plan", ha="center", va="center",
+                color=INK, transform=ax.transAxes)
+        ax.set_axis_off()
+        return None
+    ball = balls[0]
+    angles, handles, grid = world.planner.refinement_grid(res.ctx, plan, ball)
+    deg = np.degrees(angles)
+    da = deg[1] - deg[0]
+    dh = handles[1] - handles[0]
+    im = ax.imshow(grid, origin="lower", aspect="auto", cmap=_seq_cmap(),
+                   extent=(deg[0] - da / 2, deg[-1] + da / 2, handles[0] - dh / 2, handles[-1] + dh / 2))
+    cb = fig.colorbar(im, ax=ax)
+    cb.set_label("total plan time (s); grey = invalid", fontsize=8, color=INK2)
+    pts = [(math.degrees(t[ball].angle), t[ball].handle) for _, t, _ in plan.trace if ball in t]
+    if pts:
+        px, py = zip(*pts)
+        ax.plot(px, py, color=INK, lw=1.2, marker="o", ms=4, mfc="white", mec=INK)
+        ax.plot(px[0], py[0], marker="s", ms=8, mfc="white", mec=INK, linestyle="none", label="refinement start")
+        ax.plot(px[-1], py[-1], marker="*", ms=14, mfc=ORANGE, mec=INK, linestyle="none", label="refinement end")
+    else:
+        tn = plan.tune.get(ball)
+        if tn is not None:
+            ax.plot(math.degrees(tn.angle), tn.handle, marker="*", ms=14, mfc=ORANGE, mec=INK,
+                    linestyle="none", label="current")
+    ax.legend(fontsize=8, frameon=True, loc="upper right")
+    ax.set_xlabel("approach direction offset (deg)", fontsize=9, color=INK2)
+    ax.set_ylabel("curve handle length (scale)", fontsize=9, color=INK2)
+    ax.set_title(f"Refinement grid for ball {ball} in order {order_label(plan.order)}",
+                 loc="left", fontsize=10, color=INK)
+    ax.tick_params(colors=INK2, labelsize=8)
+    return ball
+
+
+# --------------------------------------------------------------------------
+# app
+# --------------------------------------------------------------------------
+def make_figure(plt):
+    fig = plt.figure(figsize=(15, 8.2), facecolor="white")
+    gs = fig.add_gridspec(2, 2, width_ratios=[1.15, 1.0], height_ratios=[1.25, 1.0],
+                          left=0.04, right=0.985, top=0.95, bottom=0.07, wspace=0.22, hspace=0.3)
+    return fig, (fig.add_subplot(gs[:, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[1, 1]))
+
+
+def draw_all(axes, world: World, overlay=None, show_map: bool = False, selected=None) -> list:
+    draw_field(axes[0], world, overlay, show_map)
+    rows = draw_rows(axes[1], world, selected)
+    draw_profile(axes[2], world)
+    return rows
+
+
+class App:
+    def __init__(self, cfg_path: str, speed: float = 1.0):
+        import matplotlib.pyplot as plt
+        self.plt = plt
+        self.cfg_path = cfg_path
+        self.world = World(config.load(cfg_path))
+        self.speed = speed
+        self.paused = False
+        self.show_map = False
+        self.overlay = None
+        self.selected = None
+        self.rows: list = []
+        self.fig, self.axes = make_figure(plt)
+        self.grid_fig = None
+        self.fig.canvas.mpl_connect("key_press_event", self.on_key)
+        self.fig.canvas.mpl_connect("button_press_event", self.on_click)
+        self.frame_dt = 0.05
+        self.timer = self.fig.canvas.new_timer(interval=int(self.frame_dt * 1000))
+        self.timer.add_callback(self.tick)
+
+    def redraw(self) -> None:
+        self.rows = draw_all(self.axes, self.world, self.overlay, self.show_map, self.selected)
+        self.fig.canvas.draw_idle()
+
+    def advance(self, seconds: float) -> None:
+        steps = max(1, int(round(seconds / self.world.cfg.sim.dt)))
+        before = self.world.result
+        for _ in range(steps):
+            if not self.world.step():
+                break
+        if self.world.result is not before:
+            self.overlay, self.selected = None, None
+
+    def tick(self) -> None:
+        if not self.paused and not self.world.finished:
+            self.advance(self.frame_dt * self.speed)
+            self.redraw()
+
+    def on_key(self, event) -> None:
+        w = self.world
+        if event.key == " ":
+            self.paused = not self.paused
+        elif event.key == "right":
+            self.advance(w.cfg.sim.dt)
+        elif event.key == "r":
+            w.reset()
+            self.overlay, self.selected = None, None
+        elif event.key == "l":
+            try:
+                w.apply_config(config.load(self.cfg_path))
+                print("reloaded", self.cfg_path)
+            except Exception as exc:  # keep the window alive on a typo in the JSON
+                print("reload failed:", exc)
+        elif event.key == "m":
+            self.show_map = not self.show_map
+        elif event.key == "g":
+            if self.grid_fig is None or not self.plt.fignum_exists(self.grid_fig.number):
+                self.grid_fig = self.plt.figure(figsize=(7.5, 5), facecolor="white")
+            draw_refinement_grid(self.grid_fig, w)
+            self.grid_fig.tight_layout()
+            self.grid_fig.canvas.draw_idle()
+            self.grid_fig.show()
+        elif event.key == "e":
+            if w.plan is not None:
+                with open("plan_export.json", "w") as fh:
+                    json.dump(w.plan.export(w.cfg.planner.target_spacing), fh, indent=1)
+                print("wrote plan_export.json")
+        else:
+            return
+        self.redraw()
+
+    def on_click(self, event) -> None:
+        if event.inaxes is not self.axes[1] or event.ydata is None:
+            return
+        i = int(round(-event.ydata))
+        if 0 <= i < len(self.rows) and self.rows[i]["plan"] is not None:
+            self.selected = i
+            self.overlay = self.rows[i]["plan"]
+        else:
+            self.selected, self.overlay = None, None
+        self.redraw()
+
+    def run(self) -> None:
+        self.world.replan()
+        self.redraw()
+        self.timer.start()
+        self.plt.show()
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("config")
+    ap.add_argument("--speed", type=float, default=1.0, help="playback speed (1 = real time)")
+    ap.add_argument("--save", help="write one frame to this PNG instead of opening a window")
+    ap.add_argument("--grid", help="write the refinement grid to this PNG instead of opening a window")
+    ap.add_argument("--at", type=float, default=0.0, help="sim time for --save / --grid")
+    ap.add_argument("--map", action="store_true", help="show the travel-time map in --save")
+    args = ap.parse_args(argv)
+
+    if args.save or args.grid:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        world = World(config.load(args.config))
+        world.replan()
+        while world.t < args.at and world.step():
+            pass
+        if args.save:
+            fig, axes = make_figure(plt)
+            draw_all(axes, world, show_map=args.map)
+            fig.savefig(args.save, dpi=110)
+            print("saved", args.save)
+        if args.grid:
+            fig = plt.figure(figsize=(7.5, 5), facecolor="white")
+            draw_refinement_grid(fig, world)
+            fig.tight_layout()
+            fig.savefig(args.grid, dpi=110)
+            print("saved", args.grid)
+        return
+
+    App(args.config, args.speed).run()
+
+
+if __name__ == "__main__":
+    main()
