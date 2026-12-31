@@ -33,6 +33,15 @@ class Profile:
     omega: np.ndarray = None  # heading rate (rad/s) at each sample
 
 
+def _gradient(f: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """np.gradient(f, s) with h = np.diff(s), without its argument handling."""
+    slope = np.diff(f) / h
+    out = np.empty(len(f))
+    out[0], out[-1] = slope[0], slope[-1]
+    out[1:-1] = (h[1:] * slope[:-1] + h[:-1] * slope[1:]) / (h[:-1] + h[1:])
+    return out
+
+
 def compute_profile(robot, s: np.ndarray, tangent: np.ndarray, kappa: np.ndarray,
                     heading: np.ndarray, v0: float, zero_idx=(), stop_at_end: bool = True) -> Profile:
     n = len(s)
@@ -42,8 +51,9 @@ def compute_profile(robot, s: np.ndarray, tangent: np.ndarray, kappa: np.ndarray
     a_dir = robot.max_accel(dot)
 
     if n > 1:
-        dth = np.gradient(heading, s)
-        d2th = np.gradient(dth, s)
+        gaps = np.diff(s)
+        dth = _gradient(heading, gaps)
+        d2th = _gradient(dth, gaps)
     else:
         dth = np.zeros(n)
         d2th = np.zeros(n)
@@ -64,42 +74,52 @@ def compute_profile(robot, s: np.ndarray, tangent: np.ndarray, kappa: np.ndarray
     a = a_dir.tolist()
     k = np.abs(kappa).tolist()
 
-    def tangential(i: int, vi: float) -> float:
-        lateral = vi * vi * k[i]
-        rest = a[i] * a[i] - lateral * lateral
-        floor = MIN_TANGENT_SHARE * a[i]
-        return max(math.sqrt(rest) if rest > 0 else 0.0, floor)
-
+    # forward pass (accelerating) then backward pass (braking); the tangential
+    # acceleration is what is left of the budget after cornering, with a floor
+    share = MIN_TANGENT_SHARE
+    sqrt = math.sqrt
     for i in range(n - 1):
-        reach = math.sqrt(v[i] * v[i] + 2.0 * tangential(i, v[i]) * ds[i])
+        vi, ai = v[i], a[i]
+        lateral = vi * vi * k[i]
+        rest = ai * ai - lateral * lateral
+        tang = sqrt(rest) if rest > 0 else 0.0
+        if tang < share * ai:
+            tang = share * ai
+        reach = sqrt(vi * vi + 2.0 * tang * ds[i])
         if reach < v[i + 1]:
             v[i + 1] = reach
     for i in range(n - 1, 0, -1):
-        reach = math.sqrt(v[i] * v[i] + 2.0 * tangential(i, v[i]) * ds[i - 1])
+        vi, ai = v[i], a[i]
+        lateral = vi * vi * k[i]
+        rest = ai * ai - lateral * lateral
+        tang = sqrt(rest) if rest > 0 else 0.0
+        if tang < share * ai:
+            tang = share * ai
+        reach = sqrt(vi * vi + 2.0 * tang * ds[i - 1])
         if reach < v[i - 1]:
             v[i - 1] = reach
 
     # Time per step. A step also cannot be quicker than the robot can turn
     # through its heading change, which matters when a big turn is squeezed into
     # a short distance (the robot then nearly turns on the spot).
-    dh = np.abs(np.diff(heading)).tolist()
-    t = [0.0]
-    for i in range(n - 1):
-        vs = v[i] + v[i + 1]
-        step = 2.0 * ds[i] / vs if vs > 1e-9 else 0.0
-        t.append(t[-1] + max(step, dh[i] / robot.max_spin))
+    v_arr = np.array(v)
+    d_heading = np.diff(heading)
+    if n > 1:
+        vs = v_arr[:-1] + v_arr[1:]
+        step = np.where(vs > 1e-9, 2.0 * np.diff(s) / np.maximum(vs, 1e-9), 0.0)
+        dt = np.maximum(step, np.abs(d_heading) / robot.max_spin)
+        t_arr = np.concatenate([[0.0], np.cumsum(dt)])
+    else:
+        t_arr = np.zeros(1)
 
     caps = {"direction": v_dir, "spin": cap_spin, "corner": cap_corner, "spin_accel": cap_spin_accel}
-    v_arr = np.array(v)
-    t_arr = np.array(t)
     # heading rate actually implied by the timing
     omega = np.zeros(n)
     if n > 1:
-        dt = np.diff(t_arr)
-        rate = np.where(dt > 1e-9, np.diff(heading) / np.maximum(dt, 1e-9), 0.0)
+        rate = np.where(dt > 1e-9, d_heading / np.maximum(dt, 1e-9), 0.0)
         omega[0], omega[-1] = rate[0], rate[-1]
         omega[1:-1] = 0.5 * (rate[:-1] + rate[1:])
-    return Profile(v=v_arr, t=t_arr, caps=caps, total_time=t[-1], omega=omega)
+    return Profile(v=v_arr, t=t_arr, caps=caps, total_time=float(t_arr[-1]), omega=omega)
 
 
 def straight_line_time(dist: float, v_max: float, accel: float, v0: float = 0.0, v_end: float = 0.0) -> float:

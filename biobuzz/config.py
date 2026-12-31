@@ -1,12 +1,15 @@
 """Loads the JSON parameter file into plain dataclasses.
 
-Everything is in inches, seconds and (in the JSON) degrees. Angles are converted
-to radians here so the rest of the code never sees degrees.
+Everything is in inches, seconds and (in the JSON) degrees, except the JSON's
+speed_table, accel_table and max_ball_speed, which are in metres and converted
+to inches when read. Angles are converted to radians here so the rest of the
+code never sees degrees.
 """
 from __future__ import annotations
 
 import json
 import math
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -119,6 +122,11 @@ class PlannerParams:
     heading_ramp_dist: float = 6.0
     sample_spacing: float = 2.0
     eval_top: int = 10
+    drop_top: int = 1            # best orders checked for balls that need no aiming because they are collected anyway
+    beam_width: int = 60
+    face_path: bool = True
+    snap_factor: float = 1.0
+    refine: bool = True
     refine_top: int = 2
     refine_rounds: int = 3
     refine_angle_step: float = math.radians(20.0)
@@ -133,7 +141,8 @@ class PlannerParams:
 class SimParams:
     dt: float = 0.02
     true_decel: float = 15.0
-    replan_period: float = 0.3
+    replan_only_on_pickup: bool = True   # False: also every replan_period and after every knock
+    replan_period: float = 0.3           # only used when replan_only_on_pickup is False
     knock_cooldown: float = 0.5
 
 
@@ -154,6 +163,9 @@ def _strip(d: dict) -> dict:
     return {k: v for k, v in d.items() if not k.startswith("_")}
 
 
+INCHES_PER_METRE = 1.0 / 0.0254
+
+
 def _table(d: dict, value_key: str) -> tuple[np.ndarray, np.ndarray]:
     dot = np.asarray(d["dot"], dtype=float)
     val = np.asarray(d[value_key], dtype=float)
@@ -169,14 +181,24 @@ def _table(d: dict, value_key: str) -> tuple[np.ndarray, np.ndarray]:
 def from_dict(raw: dict, path: str | None = None) -> Config:
     raw = _strip(raw)
     f = _strip(raw.get("field", {}))
-    fld = Field(size=float(f.get("size", 144.0)),
-                walls=[Wall(**_strip(w)) for w in f.get("walls", [])])
+    size = float(f.get("size", 144.0))
+    # In the JSON (0, 0) is the centre of the field. Inside the planner it is
+    # the bottom-left corner, so every position is shifted here, once.
+    half = size / 2.0
+    fld = Field(size=size, walls=[Wall(**_strip(w)) for w in f.get("walls", [])])
     for w in fld.walls:
-        w.rect()  # validates orientation
+        w.x += half
+        w.y += half
+        xmin, ymin, xmax, ymax = w.rect()  # also validates orientation
+        if min(xmin, ymin) < 0 or max(xmax, ymax) > size:
+            warnings.warn(f"wall at ({w.x - half:g}, {w.y - half:g}) sticks out of the field; "
+                          f"(0, 0) is the field centre and the edges are at +/-{half:g}")
 
     r = _strip(raw.get("robot", {}))
-    sd, sv = _table(r.get("speed_table", {"dot": [-1, 0, 1], "speed": [60, 40, 60]}), "speed")
-    ad, av = _table(r.get("accel_table", {"dot": [-1, 0, 1], "accel": [80, 60, 80]}), "accel")
+    sd, sv = _table(r.get("speed_table", {"dot": [-1, 0, 1], "speed": [1.524, 1.016, 1.524]}), "speed")
+    ad, av = _table(r.get("accel_table", {"dot": [-1, 0, 1], "accel": [2.032, 1.524, 2.032]}), "accel")
+    # the tables are in m/s and m/s^2; everything inside the planner is in inches
+    sv, av = sv * INCHES_PER_METRE, av * INCHES_PER_METRE
     robot = Robot(
         length=float(r.get("length", 18.0)), width=float(r.get("width", 18.0)),
         speed_dot=sd, speed_val=sv, accel_dot=ad, accel_val=av,
@@ -191,12 +213,17 @@ def from_dict(raw: dict, path: str | None = None) -> Config:
     s = _strip(raw.get("scenario", {}))
     st, tg = s.get("start", {}), s.get("target", {})
     scenario = Scenario(
-        start_x=float(st.get("x", 20.0)), start_y=float(st.get("y", 20.0)),
+        start_x=float(st.get("x", -52.0)) + half, start_y=float(st.get("y", -52.0)) + half,
         start_heading=math.radians(st.get("heading_deg", 0.0)),
-        target_x=float(tg.get("x", 124.0)), target_y=float(tg.get("y", 124.0)),
+        target_x=float(tg.get("x", 52.0)) + half, target_y=float(tg.get("y", 52.0)) + half,
         max_time=float(s.get("max_time", 12.0)), held=int(s.get("held", 0)),
-        balls=list(s.get("balls", [])), random=_strip(s.get("random", {})),
+        balls=[{**b, "x": b["x"] + half, "y": b["y"] + half} for b in s.get("balls", [])], random=_strip(s.get("random", {})),
     )
+
+    for name, x, y in (("start", scenario.start_x, scenario.start_y), ("target", scenario.target_x, scenario.target_y)):
+        if not (0 <= x <= size and 0 <= y <= size):
+            warnings.warn(f"{name} ({x - half:g}, {y - half:g}) is outside the field; "
+                          f"(0, 0) is the field centre and the edges are at +/-{half:g}")
 
     p = _strip(raw.get("planner", {}))
     deg_keys = {"cusp_angle_deg": "cusp_angle", "intake_angle_margin_deg": "intake_angle_margin", "refine_angle_step_deg": "refine_angle_step",

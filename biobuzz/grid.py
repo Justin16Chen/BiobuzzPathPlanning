@@ -40,6 +40,16 @@ class Grid:
         self._route_cache: dict = {}   # (cell a, cell b) -> corner points of the A* path
         self._point_cache: dict = {}   # (point a, point b) -> finished route
         self._free_cells = np.argwhere(~blocked)
+        self._nb: dict = {}            # cell -> its free neighbours
+        self._rows = None              # self.blocked as plain lists, built on first use
+
+    def rows(self) -> list:
+        """The blocked array as nested lists: much faster than numpy for the
+        one-cell-at-a-time lookups in A* and line_of_sight. Do not change
+        `blocked` after the first search."""
+        if self._rows is None:
+            self._rows = self.blocked.tolist()
+        return self._rows
 
     # ---- cell helpers ----------------------------------------------------
     def to_cell(self, p) -> tuple[int, int]:
@@ -76,59 +86,84 @@ class Grid:
 
     # ---- line of sight ---------------------------------------------------
     def line_of_sight(self, a, b) -> bool:
-        a = np.asarray(a, dtype=float)
-        b = np.asarray(b, dtype=float)
-        dist = float(np.hypot(*(b - a)))
-        samples = max(2, int(dist / (self.cell * 0.5)))
-        t = (np.arange(samples + 1) / samples)[:, None]
-        pts = a + (b - a) * t
-        if (pts.min() < 0.0) or (pts.max() > self.size):
+        ax, ay, bx, by = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+        size = self.size
+        if min(ax, ay, bx, by) < 0.0 or max(ax, ay, bx, by) > size:
             return False
-        idx = (pts / self.cell).astype(int)
-        np.minimum(idx, self.n - 1, out=idx)
-        return not bool(self.blocked[idx[:, 1], idx[:, 0]].any())
+        rows, cell, top = self.rows(), self.cell, self.n - 1
+        dx, dy = bx - ax, by - ay
+        samples = max(2, int(math.hypot(dx, dy) / (cell * 0.5)))
+        for i in range(samples + 1):
+            f = i / samples
+            c = int((ax + dx * f) / cell)
+            r = int((ay + dy * f) / cell)
+            if rows[r if r < top else top][c if c < top else top]:
+                return False
+        return True
 
     # ---- A* ----------------------------------------------------------------
+    def warm_up(self) -> None:
+        """Find every free cell's neighbours now instead of during the first plan."""
+        for r, c in self._free_cells.tolist():
+            self._neighbours(r * self.n + c)
+
+    def _neighbours(self, i: int) -> list:
+        """Free neighbours of cell number i (= row * n + column) as (cell, cost),
+        without cutting a corner between two blocked cells. Kept once found."""
+        nb = self._nb.get(i)
+        if nb is None:
+            n, blocked = self.n, self.rows()
+            r, c = divmod(i, n)
+            nb = []
+            for dr, dc, cost in _DIRS:
+                nr, nc = r + dr, c + dc
+                if not (0 <= nr < n and 0 <= nc < n) or blocked[nr][nc]:
+                    continue
+                if dr != 0 and dc != 0 and (blocked[nr][c] or blocked[r][nc]):
+                    continue
+                nb.append((nr * n + nc, cost))
+            self._nb[i] = nb
+        return nb
+
     def astar(self, start_cell: tuple[int, int], goal_cell: tuple[int, int]):
         """List of cells from start to goal, or None if there is no route."""
         n = self.n
-        blocked = self.blocked
+        blocked = self.rows()
         sr, sc = start_cell
         gr, gc = goal_cell
-        if blocked[sr, sc] or blocked[gr, gc]:
+        if blocked[sr][sc] or blocked[gr][gc]:
             return None
-        g = {(sr, sc): 0.0}
-        parent: dict[tuple[int, int], tuple[int, int]] = {}
+        start, goal = sr * n + sc, gr * n + gc
+        g = {start: 0.0}
+        parent: dict[int, int] = {}
         closed = set()
-
-        def h(r, c):
-            dr, dc = abs(r - gr), abs(c - gc)
-            return (dr + dc) + (SQRT2 - 2.0) * min(dr, dc)  # octile distance
-
-        open_heap = [(h(sr, sc), 0.0, sr, sc)]
+        push, pop = heapq.heappush, heapq.heappop
+        neighbours, known = self._neighbours, self._nb
+        # Many cells tie on a grid. Weighting the distance left a hair above 1
+        # makes the tied cell nearest the goal go first, which explores far
+        # fewer cells (and cannot lengthen the path by more than 0.0001%).
+        weight, diag = 1.000001, SQRT2 - 2.0
+        open_heap = [(0.0, start)]
         while open_heap:
-            _, gcur, r, c = heapq.heappop(open_heap)
-            if (r, c) in closed:
+            _, i = pop(open_heap)
+            if i in closed:
                 continue
-            if (r, c) == (gr, gc):
-                cells = [(r, c)]
-                while cells[-1] != (sr, sc):
+            if i == goal:
+                cells = [i]
+                while cells[-1] != start:
                     cells.append(parent[cells[-1]])
-                cells.reverse()
-                return cells
-            closed.add((r, c))
-            for dr, dc, cost in _DIRS:
-                nr, nc = r + dr, c + dc
-                if not (0 <= nr < n and 0 <= nc < n) or blocked[nr, nc]:
-                    continue
-                # no cutting a corner between two blocked cells
-                if dr != 0 and dc != 0 and (blocked[r + dr, c] or blocked[r, c + dc]):
-                    continue
+                return [divmod(q, n) for q in reversed(cells)]
+            closed.add(i)
+            gcur = g[i]
+            for q, cost in known.get(i) or neighbours(i):
                 ng = gcur + cost
-                if ng < g.get((nr, nc), math.inf):
-                    g[(nr, nc)] = ng
-                    parent[(nr, nc)] = (r, c)
-                    heapq.heappush(open_heap, (ng + h(nr, nc), ng, nr, nc))
+                if ng < g.get(q, math.inf) - 1e-9:
+                    g[q] = ng
+                    parent[q] = i
+                    r, c = divmod(q, n)
+                    dr, dc = abs(r - gr), abs(c - gc)
+                    h = dr + dc + diag * (dr if dr < dc else dc)   # octile distance
+                    push(open_heap, (ng + weight * h, q))
         return None
 
     def string_pull(self, pts: list[np.ndarray]) -> list[np.ndarray]:
@@ -172,6 +207,9 @@ class Grid:
         ca = self.nearest_free(*self.to_cell(a))
         cb = self.nearest_free(*self.to_cell(b))
         key = (*ca, *cb)
+        back = self._route_cache.get((*cb, *ca))
+        if key not in self._route_cache and back is not None:
+            self._route_cache[key] = (back[0][::-1], back[1][::-1])   # same path the other way
         if key not in self._route_cache:
             cells = self.astar(ca, cb)
             if cells is None:

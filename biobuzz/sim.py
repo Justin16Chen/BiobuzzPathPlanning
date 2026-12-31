@@ -14,7 +14,7 @@ import numpy as np
 
 from . import geometry as geo
 from .ballmodel import step_ball
-from .config import Config
+from .config import INCHES_PER_METRE, Config
 from .planner import BallObs, FrozenLeg, Planner, PlanResult, RobotState, Samples
 
 
@@ -46,7 +46,7 @@ def random_balls(cfg: Config, rng: np.random.Generator) -> list[SimBall]:
     spec = cfg.scenario.random
     count = int(spec.get("count", 6))
     moving_fraction = float(spec.get("moving_fraction", 0.0))
-    max_speed = float(spec.get("max_ball_speed", 20.0))
+    max_speed = float(spec.get("max_ball_speed", 0.5)) * INCHES_PER_METRE   # given in m/s
     r = cfg.ball.radius
     size = cfg.field.size
     rects = cfg.field.rects()
@@ -109,6 +109,7 @@ class World:
         self.wall_hit_steps = 0
         self.trail: list[np.ndarray] = [self.robot.pos.copy()]
         self.committed = False
+        self._skip_commit = False
 
     def apply_config(self, cfg: Config) -> None:
         """Swap in new parameters without moving the robot or the balls, then
@@ -131,10 +132,114 @@ class World:
     def observations(self) -> list[BallObs]:
         return [BallObs(b.id, b.pos.copy(), b.vel.copy()) for b in self.free_balls()]
 
+    def set_refine(self, on: bool) -> None:
+        """Turn path refinement on or off and replan from this exact moment. A
+        leg the robot is already committed to is left alone."""
+        self.cfg.planner.refine = bool(on)
+        if not self.finished:
+            self.need_replan = True
+            self.replan()
+
+    # ---- rewinding (the viewer) -----------------------------------------
+    _SNAP_PLAIN = ("t", "omega", "held", "result", "plan_t0", "last_plan_t", "need_replan", "finished",
+                   "reached_target", "finish_time", "wall_hit_steps", "committed", "_skip_commit")
+
+    def snapshot(self) -> dict:
+        """Everything that changes during a run, cheap enough to take every step."""
+        snap = {k: getattr(self, k) for k in self._SNAP_PLAIN}
+        r = self.robot
+        snap["robot"] = (r.pos.copy(), r.heading, r.vel.copy(), r.omega)
+        snap["balls"] = [(b.id, b.pos.copy(), b.vel.copy(), b.state, b.knocks, b.last_knock_t) for b in self.balls]
+        snap["n_events"], snap["n_plan_ms"], snap["n_trail"] = len(self.events), len(self.plan_ms), len(self.trail)
+        return snap
+
+    def restore(self, snap: dict) -> None:
+        """Go back to a snapshot taken earlier in this run."""
+        for k in self._SNAP_PLAIN:
+            setattr(self, k, snap[k])
+        pos, heading, vel, omega = snap["robot"]
+        self.robot = RobotState(pos.copy(), heading, vel.copy(), omega)
+        self.balls = [SimBall(i, p.copy(), v.copy(), st, kn, lk) for i, p, v, st, kn, lk in snap["balls"]]
+        del self.events[snap["n_events"]:]
+        del self.plan_ms[snap["n_plan_ms"]:]
+        del self.trail[snap["n_trail"]:]
+
+    # ---- editing by hand (the viewer) -----------------------------------
+    def legal_ball_pos(self, pos) -> np.ndarray | None:
+        """pos pulled inside the field, or None if it is inside a wall."""
+        r = self.cfg.ball.radius
+        p = np.clip(np.asarray(pos, dtype=float), r, self.cfg.field.size - r)
+        for x0, y0, x1, y1 in self.rects:
+            if x0 - r < p[0] < x1 + r and y0 - r < p[1] < y1 + r:
+                return None
+        return p
+
+    def ball_at(self, pos, slack: float = 1.5) -> SimBall | None:
+        """The free ball under a point, if any."""
+        best, best_d = None, self.cfg.ball.radius + slack
+        for b in self.free_balls():
+            d = float(np.hypot(*(b.pos - np.asarray(pos, dtype=float))))
+            if d <= best_d:
+                best, best_d = b, d
+        return best
+
+    def add_ball(self, pos) -> SimBall | None:
+        p = self.legal_ball_pos(pos)
+        if p is None:
+            return None
+        ball = SimBall(max((b.id for b in self.balls), default=-1) + 1, p, np.zeros(2))
+        self.balls.append(ball)
+        self.balls_edited()
+        return ball
+
+    def remove_ball(self, ball_id: int) -> bool:
+        n = len(self.balls)
+        self.balls = [b for b in self.balls if not (b.id == ball_id and b.state == "free")]
+        if len(self.balls) == n:
+            return False
+        self.balls_edited()
+        return True
+
+    def move_ball(self, ball_id: int, pos, replan: bool = True) -> bool:
+        """Put a free ball somewhere else, at rest. With replan=False the
+        caller must call balls_edited() when it has finished moving."""
+        ball = next((b for b in self.balls if b.id == ball_id and b.state == "free"), None)
+        p = self.legal_ball_pos(pos)
+        if ball is None or p is None:
+            return False
+        ball.pos, ball.vel = p, np.zeros(2)
+        if replan:
+            self.balls_edited()
+        return True
+
+    def set_ball_velocity(self, ball_id: int, vel, replan: bool = True) -> bool:
+        """Set a free ball rolling (in/s). With replan=False the caller must
+        call balls_edited() when it has finished changing it."""
+        ball = next((b for b in self.balls if b.id == ball_id and b.state == "free"), None)
+        if ball is None:
+            return False
+        ball.vel = np.array(vel, dtype=float)
+        if replan:
+            self.balls_edited()
+        return True
+
+    def balls_edited(self) -> None:
+        """Replan from scratch after a hand edit: the edit is treated like a
+        collect or knock event, and the current leg is not kept frozen because
+        the ball it was aimed at may have moved or gone."""
+        if self.finished:
+            return
+        self.need_replan = True
+        self._skip_commit = True
+        self.replan()
+
     # ---- planning ------------------------------------------------------
     def _frozen_leg(self) -> FrozenLeg | None:
         """If the robot is within commit_distance of the ball it is driving at,
         return the rest of that leg so the planner leaves it alone."""
+        if self._skip_commit:
+            self._skip_commit = False
+            return None
         plan = self.plan
         if plan is None or not plan.order or plan.samples is None:
             return None
@@ -203,7 +308,8 @@ class World:
         if self.finished:
             return False
         sim = self.cfg.sim
-        if self.need_replan or self.t - self.last_plan_t >= sim.replan_period - 1e-9:
+        due = not sim.replan_only_on_pickup and self.t - self.last_plan_t >= sim.replan_period - 1e-9
+        if self.need_replan or due:
             self.replan()
 
         dt = sim.dt
@@ -226,11 +332,12 @@ class World:
 
         self._contacts()
 
-        # done when the path to the target has been driven to its end
+        # done when the path to the target has been driven to its end, even if
+        # a ball on it was missed: without a pickup there is no new plan
         plan = self.plan
         tau = self.t - self.plan_t0
         target = self.planner.target
-        if not plan.order and tau >= plan.total_time - 1e-9:
+        if tau >= plan.total_time - 1e-9 and not self.need_replan:
             if float(np.hypot(*(self.robot.pos - target))) < 1.0:
                 self.finished = True
                 self.reached_target = True
@@ -282,7 +389,8 @@ class World:
             if self.t - b.last_knock_t > cfg.sim.knock_cooldown:
                 b.knocks += 1
                 self.events.append((self.t, "knock", b.id))
-                self.need_replan = True
+                if not cfg.sim.replan_only_on_pickup:
+                    self.need_replan = True
             b.last_knock_t = self.t
 
     # ---- whole run -----------------------------------------------------

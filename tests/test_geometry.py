@@ -72,3 +72,10 @@ def test_edge_margin_narrows_the_front_face():
     assert geo.classify_contact(11.0, 8.0, -30.0, 0.0, HL, HW, LIMIT) == "collect"
     assert geo.classify_contact(11.0, 8.0, -30.0, 0.0, HL, HW, LIMIT, edge_margin=2.0) == "knock"
     assert geo.classify_contact(11.0, 6.5, -30.0, 0.0, HL, HW, LIMIT, edge_margin=2.0) == "collect"
+
+
+def test_bezier_sample_matches_the_formulas():
+    c = geo.Bezier(*(np.array(q, dtype=float) for q in ((0, 0), (10, 30), (40, -5), (60, 20))))
+    t = np.linspace(0, 1, 18)
+    pts, d1, d2 = c.sample(17)
+    assert np.allclose(pts, c.point(t)) and np.allclose(d1, c.deriv(t)) and np.allclose(d2, c.deriv2(t))

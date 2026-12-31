@@ -73,6 +73,7 @@ class BallTrack:
     def __init__(self, ball_id: int, pos, vel, decel: float, field_size: float, rects: np.ndarray,
                  radius: float, restitution: float, horizon: float, stationary_speed: float = 0.5):
         self.id = ball_id
+        self._xy = None
         self.pos0 = np.asarray(pos, dtype=float).copy()
         self.vel0 = np.asarray(vel, dtype=float).copy()
         self.moving = float(np.hypot(*self.vel0)) > stationary_speed
@@ -111,6 +112,20 @@ class BallTrack:
         x = np.interp(t, self.t, self.xy[:, 0])
         y = np.interp(t, self.t, self.xy[:, 1])
         return np.stack([x, y], axis=-1)
+
+    def at_xy(self, t: float) -> tuple[float, float]:
+        """Same as at(t) for one time, as plain floats (used in tight loops)."""
+        if self._xy is None:
+            self._xy = self.xy.tolist()
+        xy = self._xy
+        if not self.moving or t <= 0.0:
+            return tuple(xy[0])
+        if t >= self.t[-1]:
+            return tuple(xy[-1])
+        i = min(int(t / PREDICT_DT), len(xy) - 2)
+        f = t / PREDICT_DT - i
+        (x0, y0), (x1, y1) = xy[i], xy[i + 1]
+        return x0 + (x1 - x0) * f, y0 + (y1 - y0) * f
 
     def vel_at(self, t: float) -> np.ndarray:
         if not self.moving or t >= self.t[-1]:

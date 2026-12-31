@@ -39,6 +39,9 @@ def rotate(v, a: float) -> np.ndarray:
     return np.array([c * v[0] - s * v[1], s * v[0] + c * v[1]])
 
 
+_BASIS: dict = {}     # sample count -> polynomial weights, see Bezier.sample
+
+
 @dataclass
 class Bezier:
     """Cubic Bezier: B(t) = u^3 P0 + 3u^2 t P1 + 3u t^2 P2 + t^3 P3."""
@@ -64,11 +67,25 @@ class Bezier:
         return (6 * u * (self.p2 - 2 * self.p1 + self.p0)
                 + 6 * t * (self.p3 - 2 * self.p2 + self.p1))
 
+    def sample(self, n: int):
+        """Points, first and second derivatives at t = 0, 1/n, ..., 1. The
+        polynomial weights are kept per n, so this is three small products."""
+        w = _BASIS.get(n)
+        if w is None:
+            t = np.linspace(0.0, 1.0, n + 1)
+            u = 1.0 - t
+            w = _BASIS[n] = (
+                np.stack([u**3, 3 * u**2 * t, 3 * u * t**2, t**3], axis=1),
+                np.stack([-3 * u**2, 3 * u**2 - 6 * u * t, 6 * u * t - 3 * t**2, 3 * t**2], axis=1),
+                np.stack([6 * u, 6 * t - 12 * u, 6 * u - 12 * t, 6 * t], axis=1))
+        ctrl = np.array([self.p0, self.p1, self.p2, self.p3])
+        return w[0].dot(ctrl), w[1].dot(ctrl), w[2].dot(ctrl)
+
     def length_estimate(self) -> float:
         """Average of chord and control polygon; good enough to pick a sample count."""
-        chord = np.linalg.norm(self.p3 - self.p0)
-        poly = (np.linalg.norm(self.p1 - self.p0) + np.linalg.norm(self.p2 - self.p1)
-                + np.linalg.norm(self.p3 - self.p2))
+        (ax, ay), (bx, by), (cx, cy), (dx, dy) = (q.tolist() for q in (self.p0, self.p1, self.p2, self.p3))
+        chord = math.hypot(dx - ax, dy - ay)
+        poly = math.hypot(bx - ax, by - ay) + math.hypot(cx - bx, cy - by) + math.hypot(dx - cx, dy - cy)
         return 0.5 * (chord + poly)
 
     def control_points(self) -> list[list[float]]:

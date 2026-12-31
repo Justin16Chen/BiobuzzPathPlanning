@@ -3,7 +3,7 @@ import math
 import numpy as np
 import pytest
 
-from biobuzz.planner import BallObs, FrozenLeg, Planner, RobotState, Samples
+from biobuzz.planner import BallObs, FrozenLeg, Planner, RobotState, Samples, Tune
 
 OPEN = []          # no walls
 
@@ -209,7 +209,7 @@ def test_export_targets_keyed_by_t(make_cfg):
     pl = Planner(cfg)
     balls = [ball(0, 70, 30), ball(1, 120, 90)]
     plan = pl.plan(state(20, 20, 45), balls, 0, 20.0).plan
-    out = plan.export(cfg.planner.target_spacing)
+    out = plan.export(cfg.planner.target_spacing, cfg.field.size)
     assert len(out["curves"]) == len(plan.curves)
     sm = plan.samples
     for ci, c in enumerate(out["curves"]):
@@ -300,3 +300,119 @@ def test_spinning_onto_a_ball_beside_the_robot_is_seen_as_a_knock(make_cfg):
         assert first[0] >= 9 - 1e-6 and abs(first[1]) <= 9      # first touch is on the front face
     else:
         assert p.order == ()
+
+
+def _heading_error(sm):
+    """Angle between the robot's heading and its travel direction at each sample."""
+    travel = np.arctan2(sm.tangent[:, 1], sm.tangent[:, 0])
+    return np.abs((sm.heading - travel + math.pi) % (2 * math.pi) - math.pi)
+
+
+def test_face_path_style_snaps_early_and_follows_the_tangent(make_cfg):
+    # long straight leg, robot starts sideways to it
+    cfg = make_cfg(walls=[], target=(120, 72))
+    pl = Planner(cfg)
+    ctx = pl.make_context(state(24, 72, 90), [ball(0, 110, 72)], 0, 12.0)
+    even = pl.evaluate(ctx, (0,), {0: Tune()})
+    face = pl.evaluate(ctx, (0,), {0: Tune(face_path=True)})
+    assert even.valid and face.valid
+
+    def share_sideways(plan):
+        sm = plan.samples
+        leg = sm.leg_idx == 0
+        return float(np.mean(_heading_error(sm)[leg] > math.radians(10)))
+    assert share_sideways(face) < 0.5 * share_sideways(even)
+    # and it is facing exactly along the path well before the ball
+    sm = face.samples
+    second_half = (sm.leg_idx == 0) & (sm.s > 45)
+    assert np.all(_heading_error(sm)[second_half] < 1e-3)
+    # no jump in heading, and the spin limit holds
+    for plan in (even, face):
+        rate = np.abs(np.diff(plan.samples.heading)) / np.maximum(np.diff(plan.samples.t), 1e-9)
+        assert rate.max() <= cfg.robot.max_spin * 1.001
+
+
+def test_face_path_still_arrives_at_the_tuned_pickup_heading(make_cfg):
+    cfg = make_cfg(walls=[], target=(120, 72))
+    pl = Planner(cfg)
+    ctx = pl.make_context(state(24, 40, 0), [ball(0, 90, 72)], 0, 12.0)
+    off = math.radians(20)
+    a = pl.evaluate(ctx, (0,), {0: Tune(heading=off)})
+    b = pl.evaluate(ctx, (0,), {0: Tune(heading=off, face_path=True)})
+    end_a = int(np.flatnonzero(a.samples.leg_idx == 0)[-1])
+    end_b = int(np.flatnonzero(b.samples.leg_idx == 0)[-1])
+    assert b.valid and np.isclose(a.samples.heading[end_a], b.samples.heading[end_b])
+
+
+def test_choose_turns_never_makes_the_plan_slower(make_cfg):
+    cfg = make_cfg()
+    pl = Planner(cfg)
+    rng = np.random.default_rng(4)
+    used = 0
+    for _ in range(8):
+        balls = [ball(i, *rng.uniform(20, 124, 2)) for i in range(5)]
+        balls = [b for b in balls if not pl.grid.is_blocked_point(b.pos)][:3]
+        ctx = pl.make_context(state(20, 20, 45), balls, 0, 20.0)
+        base = pl.evaluate(ctx, tuple(b.id for b in balls))
+        if not base.valid:
+            continue
+        best = pl.choose_turns(ctx, base)
+        assert best.valid and best.total_time <= base.total_time
+        used += any(t.face_path for t in best.tune.values())
+    assert used > 0
+
+
+def test_one_pass_is_enough_for_two_touching_balls(make_cfg):
+    cfg = make_cfg(walls=[], target=(72, 127))
+    pl = Planner(cfg)
+    # touching pair, side by side as seen from the robot, off to one side
+    balls = [ball(0, 34.9, 70.7), ball(1, 39.1, 73.3)]
+    plan = pl.plan(state(72, 17, 90), balls, 0, 12.0).plan
+    both = pl.evaluate(pl.make_context(state(72, 17, 90), balls, 0, 12.0), (0, 1))
+    assert plan.valid and len(plan.order) == 1
+    assert {b for b, _, _ in plan.collected} == {0, 1}
+    assert plan.total_time < both.total_time - 0.5
+
+
+def test_ball_on_the_way_to_the_target_is_not_aimed_at(make_cfg):
+    cfg = make_cfg(walls=[], target=(120, 72))
+    pl = Planner(cfg)
+    plan = pl.plan(state(20, 40), [ball(0, 50, 72), ball(1, 85, 74)], 0, 12.0).plan
+    assert plan.valid and plan.order == (0,)
+    assert {b for b, _, _ in plan.collected} == {0, 1}
+
+
+def test_balls_far_apart_are_all_still_aimed_at(make_cfg):
+    cfg = make_cfg(walls=[], target=(120, 120))
+    pl = Planner(cfg)
+    plan = pl.plan(state(20, 20), [ball(0, 30, 100), ball(1, 110, 40)], 0, 20.0).plan
+    assert plan.valid and set(plan.order) == {0, 1}
+
+
+def test_one_pass_makes_a_deadline_that_two_do_not(make_cfg):
+    cfg = make_cfg(walls=[], target=(72, 127))
+    pl = Planner(cfg)
+    start, balls = state(72, 17, 90), [ball(0, 34.9, 70.7), ball(1, 39.1, 73.3)]
+    one = pl.plan(start, balls, 0, 12.0).plan.total_time
+    plan = pl.plan(start, balls, 0, one + 0.6).plan
+    assert plan.valid and {b for b, _, _ in plan.collected} == {0, 1}
+
+
+def test_free_pickup_on_the_frozen_leg_is_counted_once(make_cfg):
+    cfg = make_cfg(walls=[], target=(120, 72))
+    pl = Planner(cfg)
+    s0 = state(30, 72)
+    alone = pl.plan(s0, [ball(0, 60, 74)], 0, 20.0).plan
+    leg = alone.samples.leg_idx == 0
+    sm = alone.samples
+    part = Samples(*(getattr(sm, f)[leg] for f in ("xy", "tangent", "heading", "v", "t", "s",
+                                                   "curve_idx", "curve_t", "leg_idx")))
+    frozen = FrozenLeg(ball_id=0, samples=part,
+                       curves=[c for c, j in zip(alone.curves, alone.curve_leg) if j == 0])
+    balls = [ball(0, 60, 74), ball(1, 60, 69), ball(2, 100, 72)]
+    res = pl.plan(s0, balls, 0, 20.0, frozen=frozen)
+    ids = [b for b, _, _ in res.plan.collected]
+    assert sorted(ids) == [0, 1, 2] and 1 not in res.plan.order
+    # with one space left it is for the ball the leg is aimed at
+    full = pl.plan(s0, balls, 3, 20.0, frozen=frozen)
+    assert [b for b, _, _ in full.plan.collected] == [0]

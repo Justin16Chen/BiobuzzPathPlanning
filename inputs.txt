@@ -1,0 +1,88 @@
+BIOBUZZ VIEWER: ALL INPUTS
+==========================
+
+Open the viewer:
+    cd ~/robotics/biobuzz_ball_collection
+    python3 -m biobuzz.viewer config/default.json
+
+Click the window once first so it receives your key presses.
+
+
+MOUSE, ON THE FIELD
+-------------------
+These work while running or paused. The sim holds still while you drag, and the
+robot replans as soon as you finish.
+
+    Left-drag a ball             Move it. It is put down at rest.
+    Hold V + left-drag a ball    Set its velocity arrow. The ball stays where it
+                                 is and the arrow follows the mouse. The arrow
+                                 shows how far the ball would roll in half a
+                                 second, so a longer arrow is a faster ball
+                                 (12 in long = 24 in/s = 0.61 m/s). The speed is
+                                 shown while you drag. Let go on the ball itself
+                                 to stop it.
+                                 Press V before you click. You can let go of V
+                                 once the drag has started.
+    Left-click empty space       Add a ball there, at rest.
+    Right-click a ball           Remove it.
+
+
+MOUSE, ON THE CANDIDATE ORDERS CHART (top right)
+------------------------------------------------
+    Left-click a row             Draw that order's path on the field (dashed).
+                                 Rows marked "estimate only" have no path.
+    Left-click empty space       Remove the drawn path.
+
+
+KEYS: TIME
+----------
+    Space                        Pause / resume.
+    Right arrow                  Pause and step forwards one sim step (0.02 s).
+    Left arrow                   Pause and step backwards one sim step.
+    Shift + Right arrow          Step forwards 10 sim steps (0.2 s).
+    Shift + Left arrow           Step backwards 10 sim steps.
+    R                            Restart from the beginning. Undoes your ball
+                                 edits.
+
+
+KEYS: PLANNING
+--------------
+    L                            Reload the JSON and replan from this moment.
+                                 (Changes to the balls or the start position
+                                 only show after R.)
+    T                            Turn path refinement on / off and replan.
+    E                            Save the current plan to plan_export.json in the
+                                 folder you started the viewer from.
+
+
+KEYS: EXTRA VIEWS
+-----------------
+    M                            Show / hide the travel-time map.
+    G                            Open the refinement grid for the next ball in a
+                                 new window.
+
+
+BUILT INTO THE WINDOW (from matplotlib, not BioBuzz)
+----------------------------------------------------
+While the zoom or pan tool is on, clicks and drags do not edit balls. Press the
+same key again to turn the tool off.
+
+    O                            Zoom tool on / off.
+    P                            Pan tool on / off.
+    H or Home                    Reset the view.
+    C or Backspace               Previous view.
+    S or Ctrl+S                  Save the window as an image.
+    F or Ctrl+F                  Full screen on / off.
+    Q or Ctrl+W                  Close the window.
+
+
+COMMAND LINE OPTIONS
+--------------------
+Add these after "python3 -m biobuzz.viewer config/default.json".
+
+    --speed 0.5                  Playback speed. 1 is real time, 0.5 is half.
+    --save frame.png             Save one picture instead of opening a window.
+    --grid grid.png              Save the refinement grid instead of opening a
+                                 window.
+    --at 2.0                     Sim time in seconds for --save and --grid.
+    --map                        Show the travel-time map in the --save picture.

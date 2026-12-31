@@ -84,3 +84,34 @@ def test_distance_map():
     r, c = g.to_cell([110, 72])
     assert d[r, c] > 80.0                 # has to go round
     assert math.isinf(d[g.to_cell([72, 72])])
+
+
+def test_astar_finds_the_shortest_path():
+    # compare with a plain Dijkstra search over the same moves
+    import heapq
+    rng = np.random.default_rng(5)
+    g = Grid(144.0, np.array([[47.0, 52.0, 49.0, 91.0], [95.0, 52.0, 97.0, 91.0]]), 3.0, 14.0)
+    free = np.argwhere(~g.blocked)
+
+    def cost(cells):
+        return sum(np.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(cells[:-1], cells[1:]))
+
+    for _ in range(15):
+        a, b = (tuple(int(q) for q in free[k]) for k in rng.integers(len(free), size=2))
+        best = {a: 0.0}
+        heap = [(0.0, a)]
+        while heap:
+            d, (r, c) = heapq.heappop(heap)
+            if (r, c) == b:
+                break
+            if d > best[(r, c)]:
+                continue
+            for q, step in g._neighbours(r * g.n + c):
+                rc = divmod(q, g.n)
+                if d + step < best.get(rc, np.inf) - 1e-12:
+                    best[rc] = d + step
+                    heapq.heappush(heap, (d + step, rc))
+        cells = g.astar(a, b)
+        assert cells[0] == a and cells[-1] == b
+        assert not any(g.blocked[r, c] for r, c in cells)
+        assert np.isclose(cost(cells), best[b])

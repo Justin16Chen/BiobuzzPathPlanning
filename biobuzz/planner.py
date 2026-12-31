@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -57,9 +57,10 @@ class Tune:
     angle: float = 0.0     # rotation of the approach direction (rad)
     handle: float = 1.0    # scale on the Bezier handle length at the ball
     heading: float = 0.0   # heading offset from the approach direction (rad)
+    face_path: bool = False # leg ending here: snap to the path tangent and follow it (else one even turn)
 
     def copy(self) -> "Tune":
-        return Tune(self.angle, self.handle, self.heading)
+        return Tune(self.angle, self.handle, self.heading, self.face_path)
 
 
 @dataclass
@@ -143,10 +144,12 @@ class Plan:
             prev = t
         return out
 
-    def export(self, target_spacing: float) -> dict:
+    def export(self, target_spacing: float, field_size: float) -> dict:
         """The path in the form the robot follows: cubic Bezier curves, each with
-        speed targets and heading targets keyed by the Bezier parameter t."""
+        speed targets and heading targets keyed by the Bezier parameter t.
+        Positions are in inches from the centre of the field, as in the JSON."""
         sm = self.samples
+        half = field_size / 2.0
         out = []
         for ci, curve in enumerate(self.curves):
             idx = np.flatnonzero(sm.curve_idx == ci)
@@ -166,7 +169,7 @@ class Plan:
                 keep.append(len(ii) - 1)
             out.append({
                 "leg": int(self.curve_leg[ci]),
-                "control_points": curve.control_points(),
+                "control_points": [[x - half, y - half] for x, y in curve.control_points()],
                 "velocity_targets": [[round(ts[j], 4), round(float(sm.v[ii[j]]), 3)] for j in keep],
                 "heading_targets_deg": [[round(ts[j], 4), round(math.degrees(float(sm.heading[ii[j]])), 2)]
                                         for j in keep],
@@ -183,6 +186,16 @@ class FrozenLeg:
     samples: Samples
     curves: list
     conf: float = 1.0
+    free: list = field(default_factory=list)   # other balls this leg collects: (ball id, time, confidence)
+
+    @property
+    def count(self) -> int:
+        """Balls collected by the end of this leg."""
+        return 1 + len(self.free)
+
+    @property
+    def total_conf(self) -> float:
+        return self.conf + sum(c for _, _, c in self.free)
 
 
 @dataclass
@@ -193,6 +206,7 @@ class PlanResult:
     ctx: "_Ctx"
     n_orders: int = 0
     n_evals: int = 0
+    stage_ms: dict = field(default_factory=dict)   # enumerate / evaluate / refine / other
 
 
 @dataclass
@@ -203,12 +217,52 @@ class _Ctx:
     time_left: float
     t_offset: float = 0.0
     frozen: FrozenLeg | None = None
+    cache: dict = field(default_factory=dict)   # leg geometry, for one planning call
+    still_xy: np.ndarray | None = None          # ball positions, if no ball is moving
+
+    def __post_init__(self):
+        if self.tracks and not any(tr.moving for tr in self.tracks.values()):
+            self.still_xy = np.array([tr.pos0 for tr in self.tracks.values()])
+
+    @property
+    def start_held(self) -> int:
+        """Balls on board where planning starts (after the frozen leg, if any)."""
+        return self.held + (self.frozen.count if self.frozen else 0)
+
+    @property
+    def start_conf(self) -> float:
+        return self.frozen.total_conf if self.frozen else 0.0
 
 
 # --------------------------------------------------------------------------
 # planner
 # --------------------------------------------------------------------------
 _FEASIBLE_OFFSETS = [0.0]
+_MISS = object()
+_REFINE_GAIN = 0.3    # s, roughly what refinement saves on a plan
+_STEPS: dict = {}
+
+
+def _ease(s: np.ndarray, begin: float, length: float, ramp_dist: float, ramp_in: bool) -> np.ndarray:
+    """0 before `begin`, 1 after begin + length, rising at an even rate between
+    with short ramps at the ends (ramp_in False: already turning, no first ramp)."""
+    u = np.clip((s - begin) / length, 0.0, 1.0)
+    ramp = min(ramp_dist / length, 1.0 / 3.0)
+    rate = np.minimum(1.0, (1.0 - u) / ramp)
+    if ramp_in:
+        rate = np.minimum(rate, u / ramp)
+    rate = np.maximum(rate, 0.0)
+    frac = np.concatenate([[0.0], np.cumsum(0.5 * (rate[1:] + rate[:-1]) * np.diff(u))])
+    return frac / frac[-1] if frac[-1] > 1e-12 else (u >= 1.0).astype(float)
+
+
+def _unit_steps(n: int) -> np.ndarray:
+    """np.linspace(0, 1, n + 1), kept so it is not rebuilt for every curve."""
+    ts = _STEPS.get(n)
+    if ts is None:
+        ts = _STEPS[n] = np.linspace(0.0, 1.0, n + 1)
+        ts.setflags(write=False)
+    return ts
 for _k in range(1, 9):
     _FEASIBLE_OFFSETS += [math.radians(22.5 * _k), -math.radians(22.5 * _k)]
 _FEASIBLE_OFFSETS = _FEASIBLE_OFFSETS[:-1]  # +180 and -180 are the same
@@ -226,6 +280,7 @@ class Planner:
         # closer to a wall than this are allowed if the exact body check passes.
         inflate = self.robot.half_diagonal + self.p.wall_margin
         self.grid = Grid(self.field_size, self.rects, self.p.grid_size, inflate)
+        self.grid.warm_up()
         self.half_l = self.robot.length / 2
         self.half_w = self.robot.width / 2
         self.radius = cfg.ball.radius
@@ -255,6 +310,21 @@ class Planner:
         overlaps a wall."""
         xy = np.atleast_2d(xy)
         heading = np.atleast_1d(heading)
+        if len(xy) > 4:
+            # poses whose centre is further than the half-diagonal from
+            # everything cannot touch; check the rest exactly
+            reach = self.robot.half_diagonal + 1e-6
+            x, y = xy[:, 0], xy[:, 1]
+            near = (x < reach) | (x > self.field_size - reach) | (y < reach) | (y > self.field_size - reach)
+            for xmin, ymin, xmax, ymax in self.rects:
+                near |= (x > xmin - reach) & (x < xmax + reach) & (y > ymin - reach) & (y < ymax + reach)
+            out = np.zeros(len(xy), dtype=bool)
+            if near.any():
+                out[near] = self._body_hits_wall_exact(xy[near], heading[near])
+            return out
+        return self._body_hits_wall_exact(xy, heading)
+
+    def _body_hits_wall_exact(self, xy: np.ndarray, heading: np.ndarray) -> np.ndarray:
         c, s = np.cos(heading)[:, None], np.sin(heading)[:, None]
         px, py = self._perim[:, 0][None, :], self._perim[:, 1][None, :]
         wx = xy[:, 0:1] + c * px - s * py
@@ -275,14 +345,6 @@ class Planner:
             self._dist_cache[key] = d
         return d
 
-    def _turn_penalty(self, d_in, d_out) -> float:
-        """Rough time lost changing direction: a full reversal costs about one
-        brake-and-accelerate, v / a."""
-        if d_in is None:
-            return 0.0
-        cosang = max(-1.0, min(1.0, float(d_in @ d_out)))
-        return (self.robot.forward_speed / self.robot.forward_accel) * 0.5 * (1.0 - cosang)
-
     # ---- 1. coarse order search ------------------------------------------
     def _enumerate(self, ctx: _Ctx):
         """Every order of up to (capacity - held) balls, with a cheap time
@@ -293,53 +355,91 @@ class Planner:
         start_over = 0.5 * (v / a) * max(0.0, 1.0 - speed0 / v)
         stop_over = 0.5 * (v / a)
         budget = ctx.time_left * self.p.coarse_time_slack
-        max_len = max(0, self.robot.capacity - ctx.held)
+        max_len = max(0, self.robot.capacity - ctx.start_held)
         if self.p.strategy == "greedy":
             max_len = min(max_len, 1)
         ids = list(ctx.tracks.keys())
-        target = self.target
-        start_dir = geo.unit(ctx.start.vel) if speed0 > 5.0 else None
+        tracks = ctx.tracks
+        dist, hypot, isfinite = self._dist, math.hypot, math.isfinite
+        conf_len = self.p.confidence_length
+        half_va = 0.5 * v / a
+        tx, ty = float(self.target[0]), float(self.target[1])
+        still = {b: tr.at_xy(0.0) for b, tr in tracks.items() if not tr.moving}
+        hop: dict = {}    # (from ball, to ball or None for the target) -> distance and direction
         out = []
 
-        def visit(pos, t, d_in, conf, order, legs, guess, remaining):
-            d_t = self._dist(pos, target)
-            if math.isfinite(d_t):
-                dir_t = geo.unit(target - pos)
-                leg = d_t / v + self._turn_penalty(d_in, dir_t) + stop_over
-                total = t + leg
-                if total <= budget or not order:
-                    out.append({"order": tuple(order), "conf": conf, "time": total,
-                                "leg_times": legs + [leg], "guess": dict(guess)})
-            if len(order) >= max_len:
-                return
-            for b in remaining:
-                tr = ctx.tracks[b]
-                if tr.moving:
-                    t_arr = t
-                    bp = tr.at(t)
-                    for _ in range(3):
-                        d = self._dist(pos, bp)
-                        if not math.isfinite(d):
-                            break
-                        t_arr = t + d / v
-                        bp = tr.at(t_arr)
-                    d = self._dist(pos, bp)
-                else:
-                    bp = tr.pos0
-                    d = self._dist(pos, bp)
-                if not math.isfinite(d):
-                    continue
-                dir_b = geo.unit(bp - pos)
-                leg = d / v + self._turn_penalty(d_in, dir_b)
-                t_arr = t + leg
-                # cannot possibly still reach the target in time
-                if t_arr + float(np.hypot(*(target - bp))) / v > budget:
-                    continue
-                visit(bp, t_arr, dir_b, conf + tr.confidence(t_arr, self.p.confidence_length),
-                      order + [b], legs + [leg], {**guess, b: t_arr}, [r for r in remaining if r != b])
+        def link(src, x, y, dst, qx, qy):
+            """Route length and straight direction between two points; looked up
+            by ball number when both ends stay put."""
+            fixed = src in still and (dst is None or dst in still)
+            if fixed and (src, dst) in hop:
+                return hop[(src, dst)]
+            d = dist((x, y), (qx, qy))
+            dx, dy = qx - x, qy - y
+            n = hypot(dx, dy)
+            res = (d, dx / n, dy / n) if n >= 1e-9 else (d, 0.0, 0.0)
+            if fixed:
+                hop[(src, dst)] = res
+            return res
 
-        frozen_conf = ctx.frozen.conf if ctx.frozen else 0.0
-        visit(ctx.start.pos, ctx.t_offset + start_over, start_dir, frozen_conf, [], [], {}, ids)
+        def finish(node):
+            """Record the order that ends here and goes to the target; returns
+            its rough total time (inf if there is no route)."""
+            src, x, y, t, ux, uy, conf, order, legs, guess = node
+            d, wx, wy = link(src, x, y, None, tx, ty)
+            if not isfinite(d):
+                return math.inf
+            turn = 0.0 if ux is None else half_va * (1.0 - max(-1.0, min(1.0, ux * wx + uy * wy)))
+            leg = d / v + turn + stop_over
+            total = t + leg
+            if total <= budget or not order:
+                out.append({"order": order, "conf": conf, "time": total,
+                            "leg_times": legs + [leg], "guess": guess})
+            return total
+
+        moving_start = speed0 > 5.0
+        root = ("start", float(ctx.start.pos[0]), float(ctx.start.pos[1]), ctx.t_offset + start_over,
+                float(ctx.start.vel[0]) / speed0 if moving_start else None,     # None: (nearly) standing still
+                float(ctx.start.vel[1]) / speed0 if moving_start else None,
+                ctx.start_conf, (), [], {})
+        finish(root)
+        level = [root]
+        beam = self.p.beam_width
+        res = self.p.confidence_resolution
+        # Grow the orders one ball at a time. Of each length only the most
+        # promising beam_width are grown further.
+        for depth in range(max_len):
+            grown = []
+            for src, x, y, t, ux, uy, conf, order, legs, guess in level:
+                for b in ids:
+                    if b in order:
+                        continue
+                    tr = tracks[b]
+                    if tr.moving:
+                        bx, by = tr.at_xy(t)
+                        for _ in range(3):
+                            d = dist((x, y), (bx, by))
+                            if not isfinite(d):
+                                break
+                            bx, by = tr.at_xy(t + d / v)
+                    else:
+                        bx, by = still[b]
+                    d, wx, wy = link(src, x, y, b, bx, by)
+                    if not isfinite(d):
+                        continue
+                    turn = 0.0 if ux is None else half_va * (1.0 - max(-1.0, min(1.0, ux * wx + uy * wy)))
+                    leg = d / v + turn
+                    t_arr = t + leg
+                    # cannot possibly still reach the target in time
+                    if t_arr + hypot(tx - bx, ty - by) / v > budget:
+                        continue
+                    node = (b, bx, by, t_arr, wx, wy, conf + (tr.confidence(t_arr, conf_len) if tr.moving else 1.0),
+                            order + (b,), legs + [leg], {**guess, b: t_arr})
+                    grown.append((finish(node), node))
+            if beam > 0 and len(grown) > beam and depth < max_len - 1:
+                grown.sort(key=lambda g: (-(round(g[1][6] / res) if res > 0 else g[1][6]), g[0]))
+                grown = grown[:beam]
+            level = [node for _, node in grown]
         return out
 
     def _coarse_walk(self, ctx: _Ctx, order) -> dict:
@@ -363,9 +463,113 @@ class Planner:
     def _pose_ok(self, w, heading: float) -> bool:
         return not bool(self.body_hits_wall(np.asarray(w)[None, :], np.array([heading]))[0])
 
-    def _build(self, ctx: _Ctx, order, ball_pos: dict, tune: dict, mode: str, extra_vias: dict) -> Plan:
+    def _snap_length(self, turn: float, speed: float) -> float:
+        """Distance the robot covers while turning by `turn` as fast as it can."""
+        w, acc = self.robot.max_spin, self.robot.spin_accel
+        turn = abs(turn)
+        t = 2.0 * math.sqrt(turn / acc) if turn < w * w / acc else turn / w + w / acc
+        dist = min(speed * t + 0.5 * self.robot.forward_accel * t * t, self.robot.forward_speed * t)
+        return max(self.p.snap_factor * dist, 2.0 * self.p.sample_spacing)
+
+    def _face_path(self, tan, seg_s, h_cur: float, h_goal: float | None, rot_a: float, rot_b: float,
+                   speed: float, omega: float, shared_first: bool):
+        """Heading along one leg that snaps to the path tangent, follows it, and
+        near the end moves to the pickup heading h_goal (None: stay on the
+        tangent). Returns (headings, final heading)."""
+        phi = np.unwrap(np.arctan2(tan[:, 1], tan[:, 0]))
+        if shared_first and len(phi) > 1:
+            phi = np.unwrap(np.arctan2(tan[1:, 1], tan[1:, 0]))   # sample 0 has the previous leg's tangent
+            phi = np.concatenate([phi[:1], phi])
+        at_a = float(np.interp(rot_a, seg_s, phi))
+        shift = 2 * math.pi * round((h_cur - at_a) / (2 * math.pi))   # turn the short way
+        phi = phi + shift
+        at_a += shift
+        span = rot_b - rot_a
+        end_h = float(phi[-1]) if h_goal is None else float(phi[-1]) + float(geo.wrap(h_goal - phi[-1]))
+        off = end_h - float(np.interp(rot_b, seg_s, phi))
+        tail = 0.0 if abs(off) < 1e-3 else min(self._snap_length(off, 0.5 * self.robot.forward_speed), 0.4 * span)
+        snap = min(self._snap_length(at_a - h_cur, speed), span - tail)
+        ramp = self.p.heading_ramp_dist
+        spinning = rot_a == 0.0 and abs(omega) > 0.2 and omega * (at_a - h_cur) > 0
+        w = _ease(seg_s, rot_a, snap, ramp, not spinning)
+        h = h_cur + (phi - h_cur) * w
+        if tail > 0.0:
+            h = h + (end_h - h) * _ease(seg_s, rot_b - tail, tail, ramp, True)
+        h[seg_s >= rot_b] = end_h if h_goal is not None else h[seg_s >= rot_b]
+        return h, (end_h if h_goal is not None else float(h[-1]))
+
+    def _leg_geometry(self, poly, first_leg: bool, t_start, scale_start: float, t_end, scale_end: float,
+                      start_tan, speed0: float):
+        """Curves and samples for one leg's polyline. Returns (curves, xy,
+        tangent, curvature, curve_t, local curve index, blocked mask). The
+        mask covers the leg's samples plus, for every leg but the first, the
+        point it starts from (which belongs to the previous leg's samples)."""
+        p = self.p
+        grid = self.grid
+        segs = [geo.unit(b_ - a) for a, b_ in zip(poly[:-1], poly[1:])]
+        nseg = len(segs)
+        curves = []
+        for i in range(nseg):
+            a, b_ = poly[i], poly[i + 1]
+            length = math.hypot(b_[0] - a[0], b_[1] - a[1])
+            if i == 0:
+                entry = t_start if t_start is not None else segs[0]
+            else:
+                entry = geo.unit(segs[i - 1] + segs[i])
+                if not entry.any():
+                    entry = segs[i]
+            if i == nseg - 1:
+                exit_ = t_end if t_end is not None else segs[-1]
+            else:
+                exit_ = geo.unit(segs[i] + segs[i + 1])
+                if not exit_.any():
+                    exit_ = segs[i]
+            cp1 = p.handle_fraction * length * (scale_start if i == 0 else 1.0)
+            cp2 = p.handle_fraction * length * (scale_end if i == nseg - 1 else 1.0)
+            if first_leg and i == 0 and start_tan is not None:
+                # moving start: the handle is roughly the distance needed to change direction
+                stop = speed0 * speed0 / (2.0 * self.robot.forward_accel)
+                cp1 = min(max(stop, 0.1 * length), 0.5 * length)
+            cp1 = min(cp1, 0.6 * length)
+            cp2 = min(cp2, 0.6 * length)
+            curve = geo.Bezier(a, a + entry * cp1, b_ - exit_ * cp2, b_)
+            # a curve bulges to the outside of a turn; pull it in if that hits something
+            if grid.line_of_sight(a, b_):
+                for _ in range(4):
+                    if not grid.points_blocked(curve.sample(12)[0]).any():
+                        break
+                    cp1 *= 0.5
+                    cp2 *= 0.5
+                    curve = geo.Bezier(a, a + entry * cp1, b_ - exit_ * cp2, b_)
+            curves.append(curve)
+
+        xy, tan, kap, cidx, ct = [], [], [], [], []
+        for ci, curve in enumerate(curves):
+            n = max(4, int(math.ceil(curve.length_estimate() / p.sample_spacing)))
+            ts = _unit_steps(n)
+            pts, d1, d2 = curve.sample(n)
+            if not (first_leg and ci == 0):
+                ts, pts, d1, d2 = ts[1:], pts[1:], d1[1:], d2[1:]
+            n1 = np.hypot(d1[:, 0], d1[:, 1])
+            chord_dir = geo.unit(curve.p3 - curve.p0)
+            safe = np.where(n1[:, None] > 1e-6, d1 / np.maximum(n1, 1e-6)[:, None], chord_dir[None, :])
+            cross = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+            kappa = np.where(n1 > 1e-3, cross / np.maximum(n1, 1e-3) ** 3, 0.0)
+            xy.append(pts)
+            tan.append(safe)
+            kap.append(kappa)
+            cidx.append(np.full(len(ts), ci))
+            ct.append(ts)
+        xy = np.vstack(xy)
+        mask = grid.points_blocked(xy if first_leg else np.vstack([poly[0][None, :], xy]))
+        return (curves, xy, np.vstack(tan), np.concatenate(kap), np.concatenate(ct), np.concatenate(cidx), mask)
+
+    def _build(self, ctx: _Ctx, order, ball_pos: dict, tune: dict, mode: str, extra_vias: dict,
+               give_up_at: float = math.inf) -> Plan:
         """Build curves, profile and contacts for one order with fixed ball
-        positions. Returns a Plan (valid or not, with the reason)."""
+        positions. Returns a Plan (valid or not, with the reason). A plan that
+        takes give_up_at seconds or longer is returned as invalid without
+        checking its contacts."""
         self.n_evals += 1
         p = self.p
         plan = Plan(order=tuple(order), tune=tune, mode=mode, extra_vias=extra_vias)
@@ -408,7 +612,11 @@ class Planner:
                 # middle of the collector meets the ball even when the robot
                 # arrives partly sideways
                 w = nominal[i + 1] - geo.from_angle(h) * self.standoff
-                if self._pose_ok(w, h):
+                okey = ("pose", w.tobytes(), h)
+                ok = ctx.cache.get(okey)
+                if ok is None:
+                    ok = ctx.cache[okey] = self._pose_ok(w, h)
+                if ok:
                     chosen = (d, w, h)
                     break
             if chosen is None:
@@ -419,25 +627,42 @@ class Planner:
             heads.append(chosen[2])
         way.append(T)
 
-        # per-leg polylines (A* corners plus any knock-avoidance points)
-        polys = []
+        # per-leg polylines (A* corners plus any knock-avoidance points).
+        # Cached for this planning call: most candidates share legs, and a
+        # refinement trial only changes the two legs that touch one ball.
+        cache = ctx.cache
+        polys, poly_keys = [], []
         for j in range(k + 1):
-            chain = [way[j]] + [v for _, v in sorted(extra_vias.get(j, []), key=lambda e: e[0])] + [way[j + 1]]
-            poly = [chain[0]]
-            for a, b_ in zip(chain[:-1], chain[1:]):
-                r = self.grid.route(a, b_)
-                if r is None:
-                    plan.reason = "no route"
-                    return plan
-                poly += r[1:]
-            # drop repeated points
-            clean = [poly[0]]
-            for q in poly[1:]:
-                if np.hypot(*(q - clean[-1])) > 1e-6:
-                    clean.append(q)
+            vias = extra_vias.get(j)
+            pkey = ("poly", way[j].tobytes(), way[j + 1].tobytes(),
+                    tuple((sv, v.tobytes()) for sv, v in vias) if vias else None)
+            clean = cache.get(pkey, _MISS)
+            if clean is _MISS:
+                chain = [way[j]] + [v for _, v in sorted(vias or [], key=lambda e: e[0])] + [way[j + 1]]
+                poly = [chain[0]]
+                for a, b_ in zip(chain[:-1], chain[1:]):
+                    r = self.grid.route(a, b_)
+                    if r is None:
+                        poly = None
+                        break
+                    poly += r[1:]
+                if poly is None:
+                    clean = None
+                else:
+                    # drop repeated points
+                    clean = [poly[0]]
+                    for q in poly[1:]:
+                        if math.hypot(q[0] - clean[-1][0], q[1] - clean[-1][1]) > 1e-6:
+                            clean.append(q)
+                cache[pkey] = clean
+            if clean is None:
+                plan.reason = "no route"
+                return plan
             if len(clean) < 2:
-                clean.append(clean[0] + geo.from_angle(heads[j]) * 0.5)
+                clean = [clean[0], clean[0] + geo.from_angle(heads[j]) * 0.5]
+                pkey = None     # depends on the heading too: not cached further
             polys.append(clean)
+            poly_keys.append(pkey)
 
         # does the robot stop and change direction at each ball?
         cusp = []
@@ -465,10 +690,12 @@ class Planner:
         else:
             heads.append(h_prev)
 
-        # Bezier curves
+        # Bezier curves and their samples, one cached block per leg
         curves, curve_leg = [], []
+        xy, tan, kap, cidx, ct, lidx, masks = [], [], [], [], [], [], []
+        zero_idx, leg_last = [], []
+        count = 0
         for j, poly in enumerate(polys):
-            segs = [geo.unit(b_ - a) for a, b_ in zip(poly[:-1], poly[1:])]
             if j == 0:
                 t_start = start_tan
                 scale_start = 1.0
@@ -480,69 +707,27 @@ class Planner:
                 scale_end = (tune.get(order[j]) or Tune()).handle
             else:
                 t_end, scale_end = None, 1.0
-            nseg = len(segs)
-            for i in range(nseg):
-                a, b_ = poly[i], poly[i + 1]
-                length = float(np.hypot(*(b_ - a)))
-                if i == 0:
-                    entry = t_start if t_start is not None else segs[0]
-                else:
-                    entry = geo.unit(segs[i - 1] + segs[i])
-                    if not entry.any():
-                        entry = segs[i]
-                if i == nseg - 1:
-                    exit_ = t_end if t_end is not None else segs[-1]
-                else:
-                    exit_ = geo.unit(segs[i] + segs[i + 1])
-                    if not exit_.any():
-                        exit_ = segs[i]
-                cp1 = p.handle_fraction * length * (scale_start if i == 0 else 1.0)
-                cp2 = p.handle_fraction * length * (scale_end if i == nseg - 1 else 1.0)
-                if j == 0 and i == 0 and start_tan is not None:
-                    # moving start: the handle is roughly the distance needed to change direction
-                    stop = speed0 * speed0 / (2.0 * self.robot.forward_accel)
-                    cp1 = min(max(stop, 0.1 * length), 0.5 * length)
-                cp1 = min(cp1, 0.6 * length)
-                cp2 = min(cp2, 0.6 * length)
-                curve = geo.Bezier(a, a + entry * cp1, b_ - exit_ * cp2, b_)
-                # a curve bulges to the outside of a turn; pull it in if that hits something
-                if self.grid.line_of_sight(a, b_):
-                    probe = np.linspace(0.0, 1.0, 13)
-                    for _ in range(4):
-                        if not self.grid.points_blocked(curve.point(probe)).any():
-                            break
-                        cp1 *= 0.5
-                        cp2 *= 0.5
-                        curve = geo.Bezier(a, a + entry * cp1, b_ - exit_ * cp2, b_)
-                curves.append(curve)
-                curve_leg.append(j)
-
-        # sample
-        xy, tan, kap, cidx, ct, lidx = [], [], [], [], [], []
-        zero_idx, leg_last = [], []
-        count = 0
-        for ci, curve in enumerate(curves):
-            n = max(4, int(math.ceil(curve.length_estimate() / p.sample_spacing)))
-            ts = np.linspace(0.0, 1.0, n + 1)
-            if ci > 0:
-                ts = ts[1:]
-            pts = curve.point(ts)
-            d1 = curve.deriv(ts)
-            d2 = curve.deriv2(ts)
-            n1 = np.hypot(d1[:, 0], d1[:, 1])
-            chord_dir = geo.unit(curve.p3 - curve.p0)
-            safe = np.where(n1[:, None] > 1e-6, d1 / np.maximum(n1, 1e-6)[:, None], chord_dir[None, :])
-            cross = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
-            kappa = np.where(n1 > 1e-3, cross / np.maximum(n1, 1e-3) ** 3, 0.0)
-            xy.append(pts)
-            tan.append(safe)
-            kap.append(kappa)
-            cidx.append(np.full(len(ts), ci))
-            ct.append(ts)
-            lidx.append(np.full(len(ts), curve_leg[ci]))
-            count += len(ts)
-            if ci == len(curves) - 1 or curve_leg[ci + 1] != curve_leg[ci]:
-                leg_last.append(count - 1)
+            lkey = None
+            if poly_keys[j] is not None:
+                lkey = ("leg", poly_keys[j], j == 0, None if t_start is None else t_start.tobytes(), scale_start,
+                        None if t_end is None else t_end.tobytes(), scale_end)
+            g = cache.get(lkey) if lkey is not None else None
+            if g is None:
+                g = self._leg_geometry(poly, j == 0, t_start, scale_start, t_end, scale_end, start_tan, speed0)
+                if lkey is not None:
+                    cache[lkey] = g
+            g_curves, g_xy, g_tan, g_kap, g_ct, g_cidx, g_mask = g
+            xy.append(g_xy)
+            tan.append(g_tan)
+            kap.append(g_kap)
+            ct.append(g_ct)
+            cidx.append(g_cidx + len(curves))
+            lidx.append(np.full(len(g_ct), j))
+            masks.append(g_mask)
+            curves.extend(g_curves)
+            curve_leg.extend([j] * len(g_curves))
+            count += len(g_ct)
+            leg_last.append(count - 1)
         xy = np.vstack(xy)
         tan = np.vstack(tan)
         kap = np.concatenate(kap)
@@ -572,7 +757,7 @@ class Planner:
             # Only turn while in open space: close to a wall (pickup against a
             # wall, or backing away from one) the heading is held so the
             # corners do not swing into it.
-            open_idx = np.flatnonzero(~self.grid.points_blocked(xy[first:last_i + 1]))
+            open_idx = np.flatnonzero(~masks[j])
             if len(open_idx):
                 rot_a = float(seg_s[open_idx[0]])
                 rot_b = min(float(seg_s[open_idx[-1]]), span - min(settle, 0.5 * span))
@@ -581,17 +766,18 @@ class Planner:
             if rot_b - rot_a < 1.0:
                 rot_a, rot_b = 0.0, span
             rot_len = rot_b - rot_a
-            if rot_len > 1e-9 and abs(h_next - h_cur) > 1e-9:
-                u = np.clip((seg_s - rot_a) / rot_len, 0.0, 1.0)
-                ramp = min(p.heading_ramp_dist / rot_len, 1.0 / 3.0)
+            goal = order[j] if j < k else None
+            style = tune.get(goal)
+            if style is not None and style.face_path and rot_len > 1e-9:
+                stopped = cusp[j - 1] if j > 0 else start_tan is None
+                heading[first:last_i + 1], h_next = self._face_path(
+                    tan[first:last_i + 1], seg_s, h_cur, heads[j + 1] if j < k else None, rot_a, rot_b,
+                    0.0 if stopped else (speed0 if j == 0 else 0.7 * self.robot.forward_speed),
+                    ctx.start.omega if j == 0 else 0.0, j > 0)
+            elif rot_len > 1e-9 and abs(h_next - h_cur) > 1e-9:
                 spinning = (j == 0 and rot_a == 0.0 and ctx.start.omega * (h_next - h_cur) > 0
                             and abs(ctx.start.omega) > 0.2)
-                rate = np.minimum(1.0, (1.0 - u) / ramp)
-                if not spinning:
-                    rate = np.minimum(rate, u / ramp)
-                rate = np.maximum(rate, 0.0)
-                frac = np.concatenate([[0.0], np.cumsum(0.5 * (rate[1:] + rate[:-1]) * np.diff(u))])
-                frac = frac / frac[-1] if frac[-1] > 1e-12 else np.ones_like(frac)
+                frac = _ease(seg_s, rot_a, rot_len, p.heading_ramp_dist, not spinning)
                 heading[first:last_i + 1] = h_cur + (h_next - h_cur) * frac
             else:
                 heading[first:last_i + 1] = h_next
@@ -610,12 +796,55 @@ class Planner:
         plan.caps = prof.caps
         plan.total_time = float(t[-1])
 
-        # Contacts: step along the path and see what the robot body touches.
+        # Orders with balls must finish deadline_margin early: later replans
+        # tend to come out slightly slower than the first estimate.
+        too_late = bool(order) and plan.total_time > ctx.time_left - p.deadline_margin
+        if plan.total_time >= give_up_at:
+            plan.reason = "over max time" if too_late else "not faster"
+            return plan
+
+        # what the robot body touches on the way, aimed at or not
+        vel = tan * prof.v[:, None]
+        held, conf_sum = ctx.start_held, ctx.start_conf
+        got, lost = set(), set()
+        for tt, i, bid, kind in self._contacts(ctx, xy, heading, t, vel, prof.omega):
+            plan.contact_time[bid] = tt
+            if kind == "collect" and held < self.robot.capacity:
+                held += 1
+                c = ctx.tracks[bid].confidence(tt, p.confidence_length)
+                conf_sum += c
+                got.add(bid)
+                plan.collected.append((bid, tt, c))
+            else:
+                lost.add(bid)
+                plan.knocked.append((bid, tt, i))
+        plan.conf = conf_sum
+        plan.tier = int(round(conf_sum / p.confidence_resolution)) if p.confidence_resolution > 0 else 0
+        if p.confidence_resolution <= 0:
+            plan.tier = conf_sum
+
+        if self.body_hits_wall(xy, heading).any():
+            plan.reason = "hits wall"
+            return plan
+        for b in order:
+            if b not in got:
+                plan.reason = f"knocks ball {b}" if b in lost else f"misses ball {b}"
+                return plan
+        if too_late:
+            plan.reason = "over max time"
+            return plan
+        if plan.total_time > ctx.time_left:
+            plan.late = True
+        plan.valid = True
+        return plan
+
+    def _contacts(self, ctx: _Ctx, xy, heading, t, vel, omega) -> list:
+        """First contact of the robot body with every ball along a timed path,
+        in time order: (time, sample index, ball id, "collect" or "knock")."""
+        # Step along the path and see what the robot body touches.
         # Where the robot turns a lot between two samples (turning nearly on
         # the spot), extra poses are interpolated so a swinging corner cannot
         # pass through a ball unnoticed.
-        vel = tan * prof.v[:, None]
-        omega = prof.omega
         c_xy, c_h, c_t, c_vel, c_om = xy, heading, t, vel, omega
         c_src = np.arange(len(t))
         if len(t) > 1:
@@ -634,20 +863,24 @@ class Planner:
                 c_src = np.floor(pos_f).astype(int)
         events = []
         cosh, sinh = np.cos(c_h), np.sin(c_h)
-        for bid, tr in ctx.tracks.items():
-            bp = tr.at(c_t)
-            dx = bp[:, 0] - c_xy[:, 0]
-            dy = bp[:, 1] - c_xy[:, 1]
+        if ctx.tracks:
+            ids = list(ctx.tracks)
+            trs = [ctx.tracks[b] for b in ids]
+            if ctx.still_xy is not None:                 # nothing moves: one position per ball
+                bx, by = ctx.still_xy[:, 0:1], ctx.still_xy[:, 1:2]
+            else:
+                bp = np.stack([tr.at(c_t) for tr in trs])
+                bx, by = bp[:, :, 0], bp[:, :, 1]
+            dx = bx - c_xy[:, 0]
+            dy = by - c_xy[:, 1]
             rx = cosh * dx + sinh * dy
-            ry = -sinh * dx + cosh * dy
-            hit = np.flatnonzero(geo.circle_rect_overlap(rx, ry, self.half_l, self.half_w, self.radius))
-            if len(hit):
-                i = int(hit[0])
-                events.append((float(c_t[i]), i, bid, float(rx[i]), float(ry[i])))
+            ry = cosh * dy - sinh * dx
+            hit = geo.circle_rect_overlap(rx, ry, self.half_l, self.half_w, self.radius)
+            for m in np.flatnonzero(hit.any(axis=1)).tolist():
+                i = int(hit[m].argmax())
+                events.append((float(c_t[i]), i, ids[m], float(rx[m, i]), float(ry[m, i])))
         events.sort()
-        held = ctx.held + (1 if ctx.frozen else 0)
-        conf_sum = ctx.frozen.conf if ctx.frozen else 0.0
-        got, lost = set(), set()
+        out = []
         for tt, i, bid, rx, ry in events:
             tr = ctx.tracks[bid]
             # robot surface velocity at the ball, including spin, as the sim does
@@ -657,40 +890,12 @@ class Planner:
             rvx = cosh[i] * rel[0] + sinh[i] * rel[1]
             rvy = -sinh[i] * rel[0] + cosh[i] * rel[1]
             kind = geo.classify_contact(rx, ry, rvx, rvy, self.half_l, self.half_w, self.plan_intake_angle,
-                                        edge_margin=p.intake_edge_margin)
-            plan.contact_time[bid] = tt
-            if kind == "collect" and held < self.robot.capacity:
-                held += 1
-                c = tr.confidence(tt, p.confidence_length)
-                conf_sum += c
-                got.add(bid)
-                plan.collected.append((bid, tt, c))
-            else:
-                lost.add(bid)
-                plan.knocked.append((bid, tt, int(c_src[i])))
-        plan.conf = conf_sum
-        plan.tier = int(round(conf_sum / p.confidence_resolution)) if p.confidence_resolution > 0 else 0
-        if p.confidence_resolution <= 0:
-            plan.tier = conf_sum
+                                        edge_margin=self.p.intake_edge_margin)
+            out.append((tt, int(c_src[i]), bid, kind))
+        return out
 
-        if self.body_hits_wall(xy, heading).any():
-            plan.reason = "hits wall"
-            return plan
-        for b in order:
-            if b not in got:
-                plan.reason = f"knocks ball {b}" if b in lost else f"misses ball {b}"
-                return plan
-        # Orders with balls must finish deadline_margin early: later replans
-        # tend to come out slightly slower than the first estimate.
-        if order and plan.total_time > ctx.time_left - p.deadline_margin:
-            plan.reason = "over max time"
-            return plan
-        if plan.total_time > ctx.time_left:
-            plan.late = True
-        plan.valid = True
-        return plan
-
-    def _solve(self, ctx: _Ctx, order, tune: dict, mode: str, extra_vias: dict, guess: dict | None) -> Plan:
+    def _solve(self, ctx: _Ctx, order, tune: dict, mode: str, extra_vias: dict, guess: dict | None,
+               give_up_at: float = math.inf) -> Plan:
         """_build, repeated so moving balls are aimed at where they will be when
         the robot actually gets there."""
         times = dict(guess) if guess else self._coarse_walk(ctx, order)
@@ -700,7 +905,9 @@ class Planner:
         plan = None
         for _ in range(3 if any_moving else 1):
             ball_pos = {b: ctx.tracks[b].at(times[b]) for b in order}
-            plan = self._build(ctx, order, ball_pos, tune, mode, extra_vias)
+            # (with moving balls the contact times are needed for the next pass)
+            plan = self._build(ctx, order, ball_pos, tune, mode, extra_vias,
+                               math.inf if any_moving else give_up_at)
             if plan.samples is None or not any_moving:
                 break
             shift = 0.0
@@ -713,12 +920,13 @@ class Planner:
         return plan
 
     def evaluate(self, ctx: _Ctx, order, tune: dict | None = None, mode: str = "bisector",
-                 extra_vias: dict | None = None, guess: dict | None = None, avoid: bool = True) -> Plan:
+                 extra_vias: dict | None = None, guess: dict | None = None, avoid: bool = True,
+                 give_up_at: float = math.inf) -> Plan:
         """Full evaluation of one order, including trying to curve around balls
         that the robot body would knock on the way."""
         tune = tune or {}
         extra_vias = extra_vias or {}
-        plan = self._solve(ctx, order, tune, mode, extra_vias, guess)
+        plan = self._solve(ctx, order, tune, mode, extra_vias, guess, give_up_at)
         if not avoid:
             return plan
         # sideways shift needed to pass a ball: tight if the robot is square to
@@ -726,7 +934,7 @@ class Planner:
         clears = (self.half_w + self.radius + self.p.knock_clearance,
                   self.robot.half_diagonal + self.radius + self.p.knock_clearance)
         for _ in range(2):
-            if plan.samples is None or not plan.knocked or plan.reason in ("hits wall", "no route"):
+            if plan.samples is None or not plan.knocked or plan.reason in ("hits wall", "no route", "over max time"):
                 break
             bid, tt, i = plan.knocked[0]
             if i == 0:
@@ -744,8 +952,8 @@ class Planner:
                     continue
                 vias = {kk: list(vv) for kk, vv in extra_vias.items()}
                 vias.setdefault(leg, []).append((float(sm.s[i]), via))
-                alt = self._solve(ctx, order, tune, mode, vias, guess)
-                if alt.samples is None or alt.reason in ("hits wall", "no route"):
+                alt = self._solve(ctx, order, tune, mode, vias, guess, give_up_at)
+                if alt.samples is None or alt.reason in ("hits wall", "no route", "not faster", "over max time"):
                     continue
                 if bid in {kb for kb, _, _ in alt.knocked}:
                     continue
@@ -763,6 +971,28 @@ class Planner:
             extra_vias = plan.extra_vias
         return plan
 
+    def _most_conf(self, ctx: _Ctx) -> float:
+        """The most confidence any plan can reach: a full robot of certain balls."""
+        return (self.robot.capacity - ctx.start_held) + ctx.start_conf
+
+    def choose_turns(self, ctx: _Ctx, plan: Plan) -> Plan:
+        """Try the other turning style on each leg in turn and keep it where
+        the whole plan gets faster."""
+        if not plan.valid:
+            return plan
+        best = plan
+        base_knocked = {b for b, _, _ in plan.knocked}
+        most = self._most_conf(ctx)
+        for goal in plan.order + (None,):
+            tune = {kk: vv.copy() for kk, vv in best.tune.items()}
+            tn = tune.setdefault(goal, Tune())
+            tn.face_path = not tn.face_path
+            limit = best.total_time if best.conf >= most - 1e-9 else math.inf
+            trial = self._solve(ctx, plan.order, tune, best.mode, best.extra_vias, best.contact_time, limit)
+            if trial.valid and trial.key < best.key and not {b for b, _, _ in trial.knocked} - base_knocked:
+                best = trial
+        return best
+
     # ---- 3. refinement ------------------------------------------------------
     def refine(self, ctx: _Ctx, plan: Plan, rounds: int | None = None, start_scale: float = 1.0) -> Plan:
         """Halving step search over each ball's approach angle, handle length
@@ -777,6 +1007,7 @@ class Planner:
         max_head = 0.9 * self.plan_intake_angle
         best = plan
         base_knocked = {b for b, _, _ in plan.knocked}
+        most = self._most_conf(ctx)
         trace = [(None, {b: (best.tune.get(b) or Tune()).copy() for b in plan.order}, best.total_time)]
         for _ in range(rounds):
             for b in plan.order:
@@ -796,7 +1027,10 @@ class Planner:
                             if abs(new - tn.heading) < 1e-9:
                                 continue
                             tn.heading = new
-                        trial = self._solve(ctx, plan.order, tune, best.mode, best.extra_vias, best.contact_time)
+                        # with nothing left to gain in confidence, only a faster plan can win
+                        limit = best.total_time if best.conf >= most - 1e-9 else math.inf
+                        trial = self._solve(ctx, plan.order, tune, best.mode, best.extra_vias,
+                                            best.contact_time, limit)
                         if not trial.valid or trial.key >= best.key:
                             continue
                         if {kb for kb, _, _ in trial.knocked} - base_knocked:
@@ -821,9 +1055,76 @@ class Planner:
         if frozen is not None:
             end = frozen.samples
             start = RobotState(end.xy[-1].copy(), float(end.heading[-1]), end.tangent[-1] * float(end.v[-1]))
+            frozen = replace(frozen, free=self._free_on_leg(frozen, tracks, held, time_left))
+            for b, _, _ in frozen.free:
+                del tracks[b]        # on board by the time planning starts
             return _Ctx(start=start, tracks=tracks, held=held, time_left=time_left,
                         t_offset=float(end.t[-1]), frozen=frozen)
         return _Ctx(start=state, tracks=tracks, held=held, time_left=time_left)
+
+    def _free_on_leg(self, frozen: FrozenLeg, tracks: dict, held: int, time_left: float) -> list:
+        """Balls the frozen leg collects besides the one it is aimed at."""
+        sm = frozen.samples
+        if not tracks or len(sm.t) < 2:
+            return []
+        omega = np.gradient(sm.heading, np.maximum.accumulate(sm.t + 1e-9 * np.arange(len(sm.t))))
+        room = self.robot.capacity - held - 1        # one space is for the ball it is aimed at
+        ctx = _Ctx(start=None, tracks=tracks, held=held, time_left=time_left)
+        out = []
+        for tt, _, bid, kind in self._contacts(ctx, sm.xy, sm.heading, sm.t, sm.tangent * sm.v[:, None], omega):
+            if kind == "collect" and len(out) < room:
+                out.append((bid, tt, tracks[bid].confidence(tt, self.p.confidence_length)))
+        return out
+
+    def _maybe_free(self, ctx: _Ctx, order: tuple) -> list:
+        """Balls of `order` close enough to the straight hops between its other
+        stops that they might be collected without being aimed at. A cheap
+        filter only: the shorter order is always checked in full."""
+        times = self._coarse_walk(ctx, order)
+        out = []
+        for b in order:
+            q = ctx.tracks[b].at(times[b])
+            pts = [ctx.start.pos] + [ctx.tracks[o].at(times[o]) for o in order if o != b] + [self.target]
+            for p0, p1 in zip(pts, pts[1:]):
+                d = p1 - p0
+                f = float(np.clip(np.dot(q - p0, d) / max(float(np.dot(d, d)), 1e-9), 0.0, 1.0))
+                if float(np.hypot(*(p0 + f * d - q))) <= self.robot.width:
+                    out.append(b)
+                    break
+        return out
+
+    def _drop_free(self, ctx: _Ctx, evaluated: dict, run) -> dict:
+        """Stop aiming at balls that are collected anyway, by the pass at a
+        neighbour or on the way to another stop. For the few best orders, try
+        each one without such a ball. The contact check still counts every ball
+        the robot collects, so a shorter order only ranks higher if it really
+        collects as much. Orders that were too late are tried as well: one pass
+        may make the deadline where two do not. Returns the order each shorter
+        one came from."""
+        in_time = ctx.time_left - self.p.deadline_margin + 1e-9
+        good = sorted((pl for pl in evaluated.values() if pl.valid and pl.order), key=lambda pl: pl.key)
+        most_got = max((len(pl.collected) for pl in evaluated.values() if pl.valid), default=0)
+        late = [pl for pl in evaluated.values() if pl.reason == "over max time" and len(pl.order) > most_got]
+        came_from = {}
+        for base in good[:self.p.drop_top] + late[:self.p.drop_top]:
+            order = base.order
+            while order:
+                best = min((pl for pl in evaluated.values() if pl.valid), key=lambda pl: pl.key, default=None)
+                # if nothing can collect more than the best plan, only a faster one is of use
+                full = best is not None and best.conf >= self._most_conf(ctx) - 1e-9
+                limit = min(in_time, best.total_time) if full else in_time
+                shorter = None
+                for b in self._maybe_free(ctx, order):
+                    pl = run(tuple(o for o in order if o != b), None, limit)
+                    if pl.valid and set(order) <= {g for g, _, _ in pl.collected}:
+                        if shorter is None or pl.total_time < shorter.total_time:
+                            shorter = pl
+                if shorter is None:
+                    break
+                order = shorter.order
+                if base.valid:
+                    came_from.setdefault(order, base.order)
+        return came_from
 
     def plan(self, state: RobotState, balls: list[BallObs], held: int, time_left: float,
              prev: Plan | None = None, frozen: FrozenLeg | None = None) -> PlanResult:
@@ -834,6 +1135,7 @@ class Planner:
         self.n_evals = 0
         ctx = self.make_context(state, balls, held, time_left, frozen)
         coarse = self._enumerate(ctx)
+        t_enum = time.perf_counter()
         res = self.p.confidence_resolution
 
         def tier(c):
@@ -854,22 +1156,28 @@ class Planner:
         if prev is not None:
             skip = frozen.ball_id if frozen else None
             prev_order = tuple(b for b in prev.order if b in ctx.tracks and b != skip)
-            hint = {b: tn.copy() for b, tn in prev.tune.items() if b in ctx.tracks}
+            for b, tn in prev.tune.items():
+                if b is None or b in ctx.tracks:
+                    # with refinement off, do not reuse values it found earlier
+                    hint[b] = tn.copy() if self.p.refine else Tune()
+                    hint[b].face_path = tn.face_path and self.p.face_path
 
         evaluated: dict[tuple, Plan] = {}
+        frozen = ctx.frozen           # now also lists the balls it collects on the way
+        most = self._most_conf(ctx)   # best possible confidence
 
-        def run(order, guess=None):
+        def run(order, guess=None, give_up_at=math.inf):
             order = tuple(order)
             if order in evaluated:
                 return evaluated[order]
             cands = []
             if order and order == prev_order and hint:
-                cands.append(self.evaluate(ctx, order, {b: hint[b].copy() for b in order if b in hint},
+                cands.append(self.evaluate(ctx, order, {b: hint[b].copy() for b in order + (None,) if b in hint},
                                            prev.mode, guess=guess))
             if not cands or not cands[0].valid:
-                cands.append(self.evaluate(ctx, order, guess=guess))
-            if order and not any(c.valid for c in cands):
-                cands.append(self.evaluate(ctx, order, mode="straight", guess=guess))
+                cands.append(self.evaluate(ctx, order, guess=guess, give_up_at=give_up_at))
+            if order and not any(c.valid or c.reason in ("not faster", "over max time") for c in cands):
+                cands.append(self.evaluate(ctx, order, mode="straight", guess=guess, give_up_at=give_up_at))
             best = min(cands, key=lambda c: c.key)
             evaluated[order] = best
             return best
@@ -886,20 +1194,46 @@ class Planner:
             if n == 0:
                 continue
             found = False
+            # Total times of the valid plans whose confidence cannot be beaten.
+            # Once refine_top of them exist, an order that is slower than all
+            # of those can be dropped: it would not be chosen or refined.
+            full = []
+            n_keep = max(1, self.p.refine_top)
             for c in by_len[n][: self.p.eval_top]:
-                pl = run(c["order"], c["guess"])
+                limit = sorted(full)[n_keep - 1] if len(full) >= n_keep else math.inf
+                if c["time"] >= limit and self.p.strategy != "greedy":
+                    break    # sorted by rough time, so the rest are slower still
+                pl = run(c["order"], c["guess"], min(limit, time_left - self.p.deadline_margin + 1e-9))
                 found = found or pl.valid
+                if pl.valid and pl.conf >= most - 1e-9:
+                    full.append(pl.total_time)
                 if pl.valid and self.p.strategy == "greedy":
                     break
             if found:
                 break
         if prev_order:
             run(prev_order)
+        came_from = {}
+        if self.p.strategy != "greedy":
+            came_from = self._drop_free(ctx, evaluated, run)
 
         ranked = sorted((pl for pl in evaluated.values() if pl.valid), key=lambda pl: pl.key)
+        t_eval = time.perf_counter()
         if self.p.strategy != "greedy":
-            for pl in ranked[: self.p.refine_top]:
-                if not pl.order:
+            to_refine = ranked[: self.p.refine_top]
+            # Fewer aim points also means less to fine-tune, so an order that
+            # was shortened can end up slower than the one it came from after
+            # refinement: if they are close, refine both and let the ranking decide.
+            for pl in list(to_refine):
+                longer = evaluated.get(came_from.get(pl.order))
+                if (longer is not None and longer.total_time <= pl.total_time + _REFINE_GAIN
+                        and all(longer is not q for q in to_refine)):
+                    to_refine.append(longer)
+            for pl in to_refine:
+                order = pl.order
+                if self.p.face_path:
+                    pl = evaluated[order] = self.choose_turns(ctx, pl)
+                if not order or not self.p.refine:
                     continue
                 warm = pl.order == prev_order and bool(hint)
                 if warm:
@@ -909,6 +1243,7 @@ class Planner:
                 evaluated[pl.order] = refined
             ranked = sorted((pl for pl in evaluated.values() if pl.valid), key=lambda pl: pl.key)
 
+        t_ref = time.perf_counter()
         if ranked:
             best = ranked[0]
         else:
@@ -917,8 +1252,9 @@ class Planner:
             with_ball = [pl for pl in ranked if pl.order]
             best = with_ball[0] if with_ball else ranked[0]
 
-        # do not switch order for a marginal gain
-        if (self.p.strategy != "greedy" and prev_order and best.order != prev_order
+        # do not switch order for a marginal gain (no longer aiming at a ball
+        # that is collected anyway is not a change of route, so that is fine)
+        if (self.p.strategy != "greedy" and prev_order and not set(best.order) <= set(prev_order)
                 and prev_order in evaluated):
             old = evaluated[prev_order]
             if old.valid and old.tier >= best.tier and old.total_time <= best.total_time + self.p.switch_margin_time:
@@ -927,16 +1263,21 @@ class Planner:
         rows = self._rows(ctx, coarse, evaluated, best)
         if frozen is not None:
             best = self._prepend_frozen(frozen, best)
-        ms = (time.perf_counter() - t0) * 1000.0
+        ctx.cache.clear()
+        t1 = time.perf_counter()
+        ms = (t1 - t0) * 1000.0
+        stages = {"enumerate": (t_enum - t0) * 1e3, "evaluate": (t_eval - t_enum) * 1e3,
+                  "refine": (t_ref - t_eval) * 1e3, "other": (t1 - t_ref) * 1e3}
         return PlanResult(plan=best, rows=rows, compute_ms=ms, ctx=ctx,
-                          n_orders=len(coarse), n_evals=self.n_evals)
+                          n_orders=len(coarse), n_evals=self.n_evals, stage_ms=stages)
 
     def _prepend_frozen(self, frozen: FrozenLeg, plan: Plan) -> Plan:
         merged = Plan(order=(frozen.ball_id,) + plan.order, valid=plan.valid, reason=plan.reason,
                       late=plan.late, total_time=plan.total_time, conf=plan.conf, tier=plan.tier,
-                      collected=[(frozen.ball_id, float(frozen.samples.t[-1]), frozen.conf)] + plan.collected,
+                      collected=sorted([(frozen.ball_id, float(frozen.samples.t[-1]), frozen.conf)] + frozen.free,
+                                       key=lambda c: c[1]) + plan.collected,
                       knocked=[(b, t, i + len(frozen.samples.t)) for b, t, i in plan.knocked],
-                      contact_time=plan.contact_time, tune=plan.tune, mode=plan.mode,
+                      contact_time={**{b: t for b, t, _ in frozen.free}, **plan.contact_time}, tune=plan.tune, mode=plan.mode,
                       extra_vias=plan.extra_vias, trace=plan.trace)
         merged.curves = list(frozen.curves) + list(plan.curves)
         merged.curve_leg = [0] * len(frozen.curves) + [j + 1 for j in plan.curve_leg]

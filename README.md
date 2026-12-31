@@ -5,7 +5,12 @@ drives to a target within a time limit, plus a small Python simulation for
 testing and tuning it. Only path planning is simulated: the planner is told
 exactly where every ball is.
 
-Units are inches and seconds. Angles are degrees in the JSON.
+Positions in the JSON, the viewer and the exported path are measured from the
+**centre of the field**: x right, y up, edges at ±72 in.
+
+Units are inches and seconds, except `speed_table`, `accel_table` and
+`max_ball_speed` in the JSON, which are in m/s and m/s². Angles are degrees in the JSON. Exported target
+speeds are in in/s.
 
 ## Running it
 
@@ -18,10 +23,15 @@ python3 -m biobuzz.batch config/default.json --runs 50 --compare-greedy
 python3 -m pytest -q                                          # tests
 ```
 
-Viewer keys: `space` pause, `right` single step, `r` restart, `l` reload the JSON
-and replan the current moment, `g` refinement grid, `m` travel-time map,
+Viewer keys: `space` pause, `right` / `left` step forwards / backwards (`shift` for 10 steps), `r` restart, `l` reload the JSON
+and replan the current moment, `t` refinement on/off, `g` refinement grid, `m` travel-time map,
 `e` write the current plan to `plan_export.json`. Click a row in the candidate
 chart to draw that candidate on the field.
+
+Mouse on the field: drag a ball to move it, hold `v` and drag a ball to set its
+velocity arrow, left click empty space to add a
+ball, right click a ball to remove it. The robot replans at once. `r` restores
+the layout from the JSON. `inputs.txt` lists every input in full.
 
 Without a window:
 
@@ -64,12 +74,18 @@ Contact rules, shared by the planner and the sim:
 - Any other touch is a **knock**. The planner drops a knocked ball from the rest
   of that plan. It first tries to curve round the ball, accepting up to
   `max_detour_time` extra seconds.
-- In the sim a knocked ball bounces away and keeps rolling. On the next replan
-  it is an ordinary moving ball again.
+- In the sim a knocked ball bounces away and keeps rolling. From the next
+  pickup on it is planned for as an ordinary moving ball again.
 
-Replanning: the sim replans every `replan_period` and after every pickup or
-knock. Within `commit_distance` of the ball it is driving at (centre to centre),
-the current leg is frozen and only what follows is replanned. The order only
+Replanning: the sim plans at the start and then only when a ball is picked up
+(also a ball it was not aiming at). In between it drives the plan it has, even if
+a ball turns out to be somewhere else. Moving, adding or removing a ball by hand
+replans too. Set `replan_only_on_pickup` to false in the `sim` section to also
+replan every `replan_period` and after every knock.
+
+If a replan happens within `commit_distance` of the ball it is driving at (centre to centre),
+the
+current leg is frozen and only what follows is replanned. The order only
 changes if the new one beats the old by `switch_margin_time`.
 
 ## Output format
@@ -107,8 +123,8 @@ acceleration ramp.
 
 | name | meaning |
 |---|---|
-| `speed_table` | max speed vs dot(travel direction, direction from centre to collector); 1 forward, 0 strafe, -1 reverse; linearly interpolated |
-| `accel_table` | max acceleration vs the same dot product; shared by speeding up, braking and cornering |
+| `speed_table` | max speed (m/s) vs dot(travel direction, direction from centre to collector); 1 forward, 0 strafe, -1 reverse; linearly interpolated |
+| `accel_table` | max acceleration (m/s²) vs the same dot product; shared by speeding up, braking and cornering |
 | `max_spin_deg_s` | spin rate in place; translation speed shrinks by `spin rate / max_spin` |
 | `spin_accel_deg_s2` | angular acceleration |
 | `intake_angle_deg` | largest angle between travel direction and heading that still collects |
@@ -116,7 +132,7 @@ acceleration ramp.
 
 **scenario**: `start`, `target`, `max_time`, `held`, and either an explicit
 `balls` list of `{x, y, vx, vy}` or `random` (`seed`, `count`,
-`moving_fraction`, `max_ball_speed`).
+`moving_fraction`, `max_ball_speed` in m/s).
 
 **planner**
 
@@ -136,10 +152,16 @@ acceleration ramp.
 | `cusp_angle_deg` | sharper direction changes than this at a ball become a stop |
 | `handle_fraction` | Bezier handle length as a fraction of the segment |
 | `heading_settle_dist` | the turn finishes this far before a pickup |
+| `beam_width` | how many partial orders of each length are grown further (0 = all) |
+| `face_path` | also try the second turning style on each leg: snap to the path tangent, then follow it (`false` = one even turn only) |
+| `snap_factor` | length of that snap, 1 = as quick as the robot can turn |
+| `refine` | fine-tune the best plans (`true` / `false`); `t` in the viewer toggles it |
 | `eval_top`, `refine_top`, `refine_rounds`, `refine_*_step` | how much searching to do |
+| `drop_top` | how many of the best orders are checked for balls that need no aiming because the robot collects them anyway (default 1, 0 turns it off) |
 
 **sim**: `dt`, `true_decel` (the real ball deceleration, different from
-`model_decel` on purpose), `replan_period`, `knock_cooldown`.
+`model_decel` on purpose), `replan_only_on_pickup` (default
+true), `replan_period` (only used when that is false), `knock_cooldown`.
 
 **ball**: `radius`, `wall_restitution`, `robot_restitution`.
 
@@ -156,6 +178,7 @@ acceleration ramp.
 
 - The simulated robot follows the plan perfectly.
 - A gap narrower than the robot's diagonal plus twice `wall_margin` (about
-  28.5 in by default) is treated as closed.
+  28.5 in by default) is treated as closed. Depending on how the cells line up,
+  gaps up to about 34.5 in can be too (31.5 in with 3 in cells).
 - Balls pass through each other.
-- Planning takes roughly 0.1 to 0.2 s per call in Python with 7 balls.
+- Planning takes up to about 0.15 s per call in Python on a PC, usually much less.

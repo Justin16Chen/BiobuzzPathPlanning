@@ -1,0 +1,73 @@
+import json
+from types import SimpleNamespace
+
+import matplotlib
+import numpy as np
+import pytest
+
+matplotlib.use("Agg")
+
+from biobuzz.viewer import App  # noqa: E402
+
+
+@pytest.fixture
+def app(raw, tmp_path):
+    import matplotlib.pyplot as plt
+    raw["field"]["walls"] = []
+    raw["scenario"]["balls"] = [{"x": 0, "y": 0}, {"x": 30, "y": 30}]
+    path = tmp_path / "cfg.json"
+    path.write_text(json.dumps(raw))
+    with matplotlib.rc_context():
+        a = App(str(path))
+        a.world.replan()
+        a.redraw()
+        yield a
+        plt.close("all")
+
+
+def mouse(app, x, y, button=1):
+    return SimpleNamespace(inaxes=app.axes[0], xdata=float(x), ydata=float(y), button=button)
+
+
+def drag(app, a, b):
+    app.on_click(mouse(app, *a))
+    app.on_motion(mouse(app, *b))
+    app.on_release(mouse(app, *b))
+
+
+def key(name):
+    return SimpleNamespace(key=name)
+
+
+def test_v_drag_sets_the_velocity_and_replans(app):
+    plans = len(app.world.plan_ms)
+    app.on_key(key("v"))
+    drag(app, (72, 72), (72, 84))
+    b = app.world.balls[0]
+    assert np.allclose(b.pos, (72, 72)) and np.allclose(b.vel, (0, 24))
+    assert len(app.world.plan_ms) == plans + 1
+    assert np.allclose(app.world.result.ctx.tracks[0].vel_at(0.0), (0, 24))
+    app.advance(0.1)
+    assert app.world.balls[0].pos[1] > 73
+
+
+def test_v_drag_back_onto_the_ball_stops_it(app):
+    app.on_key(key("v"))
+    drag(app, (72, 72), (90, 72))
+    drag(app, (72, 72), (73, 72))
+    assert np.allclose(app.world.balls[0].vel, 0)
+
+
+def test_drag_without_v_still_moves_the_ball(app):
+    app.on_key(key("v"))
+    app.on_key_release(key("v"))
+    app.v_up_at -= 1.0          # released a while ago
+    drag(app, (72, 72), (72, 90))
+    b = app.world.balls[0]
+    assert np.allclose(b.pos, (72, 90)) and np.allclose(b.vel, 0)
+
+
+def test_v_click_that_misses_does_not_add_a_ball(app):
+    app.on_key(key("v"))
+    drag(app, (40, 100), (50, 100))
+    assert len(app.world.balls) == 2

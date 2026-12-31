@@ -21,7 +21,7 @@ def test_wall_rect_follows_orientation():
 
 
 def test_speed_table_is_linearly_interpolated(raw):
-    raw["robot"]["speed_table"] = {"dot": [-1, 0, 1], "speed": [30, 40, 60]}
+    raw["robot"]["speed_table"] = {"dot": [-1, 0, 1], "speed": [0.762, 1.016, 1.524]}   # m/s = 30, 40, 60 in/s
     cfg = config.from_dict(raw)
     assert cfg.robot.max_speed(1.0) == pytest.approx(60)
     assert cfg.robot.max_speed(0.5) == pytest.approx(50)
@@ -39,3 +39,37 @@ def test_set_by_path(raw):
     assert raw["planner"]["grid_size"] == 2.0
     with pytest.raises(KeyError):
         config.set_by_path(raw, "planner.not_a_parameter", 1)
+
+
+def test_speed_and_accel_tables_are_read_in_metres(raw):
+    raw["robot"]["speed_table"] = {"dot": [-1, 0, 1], "speed": [1.0, 0.5, 2.0]}
+    raw["robot"]["accel_table"] = {"dot": [-1, 0, 1], "accel": [3.0, 1.0, 2.54]}
+    robot = config.from_dict(raw).robot
+    assert robot.max_speed(1.0) == pytest.approx(2.0 / 0.0254)
+    assert robot.max_speed(0.0) == pytest.approx(0.5 / 0.0254)
+    assert robot.max_accel(1.0) == pytest.approx(100.0)
+
+
+def test_positions_are_measured_from_the_field_centre(raw):
+    raw["field"]["walls"] = [{"x": 0, "y": 10, "length": 20, "thickness": 2, "orientation": "x"}]
+    raw["scenario"].update(start={"x": -50, "y": 0, "heading_deg": 0}, target={"x": 0, "y": 55},
+                           balls=[{"x": 30, "y": -30, "vx": 4}])
+    cfg = config.from_dict(raw)
+    assert (cfg.field.walls[0].x, cfg.field.walls[0].y) == (72, 82)
+    sc = cfg.scenario
+    assert (sc.start_x, sc.start_y, sc.target_x, sc.target_y) == (22, 72, 72, 127)
+    assert sc.balls == [{"x": 102, "y": 42, "vx": 4}]
+    assert raw["scenario"]["balls"] == [{"x": 30, "y": -30, "vx": 4}]     # the input is left alone
+
+    from biobuzz.sim import World
+    w = World(cfg)
+    w.replan()
+    curves = w.plan.export(6.0, cfg.field.size)["curves"]
+    assert curves[0]["control_points"][0] == pytest.approx([-50, 0])
+    assert curves[-1]["control_points"][-1] == pytest.approx([0, 55])
+
+
+def test_positions_outside_the_field_give_a_warning(raw):
+    raw["scenario"]["target"] = {"x": 0, "y": 124}
+    with pytest.warns(UserWarning, match="target"):
+        config.from_dict(raw)

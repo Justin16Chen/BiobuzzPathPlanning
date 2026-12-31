@@ -8,25 +8,41 @@ Window layout: the field on the left, the ranked candidate orders top right,
 the speed profile with its caps bottom right.
 
 Keys:
-    space   pause / resume            right   step once while paused
+    space   pause / resume
+    right / left              step one sim step forwards / backwards (pauses)
+    shift+right / shift+left  step 10 sim steps
     r       restart the scenario      l       reload the JSON and replan this moment
     g       refinement grid for the next ball (new window)
+    t       turn path refinement on / off and replan (shown in the title)
     m       toggle the travel-time map
     e       write the current plan to plan_export.json
 Click a row in the candidate chart to draw that candidate's path on the field.
+
+Mouse on the field (works while running or paused; the robot replans at once):
+    drag a ball             move it (it is put down at rest)
+    hold v and drag a ball  set its velocity: the arrow follows the mouse
+    left click empty space  add a ball there
+    right click a ball      remove it
+
+inputs.txt lists every input in full.
 """
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import math
+import time
 
 import numpy as np
 
 from . import config
 from . import geometry as geo
 from .planner import Planner
+from .config import INCHES_PER_METRE
 from .sim import World
+
+ARROW_SECONDS = 0.5     # a ball's arrow shows how far it would roll in this time
 
 # Reference palette (light surface). Text always uses the text inks.
 INK = "#191919"
@@ -73,6 +89,10 @@ def draw_field(ax, world: World, overlay=None, show_map: bool = False) -> None:
     ax.set_aspect("equal")
     ax.set_xticks(np.arange(0, size + 1, 24))
     ax.set_yticks(np.arange(0, size + 1, 24))
+    # drawn from the corner, labelled from the centre like the JSON
+    ax.xaxis.set_major_formatter(lambda v, _: f"{v - size / 2:g}")
+    ax.yaxis.set_major_formatter(lambda v, _: f"{v - size / 2:g}")
+    ax.format_coord = lambda x, y: f"x={x - size / 2:.1f}  y={y - size / 2:.1f}"
     ax.tick_params(colors=INK2, labelsize=8)
     for sp in ax.spines.values():
         sp.set_color(INK2)
@@ -119,7 +139,7 @@ def draw_field(ax, world: World, overlay=None, show_map: bool = False) -> None:
                             lw=2 if b.id in planned else 1.5, hatch="xxx" if knocked else None, zorder=7))
         speed = float(np.hypot(*b.vel))
         if speed > 0.5:
-            ax.annotate("", xy=b.pos + b.vel * 0.5, xytext=b.pos,
+            ax.annotate("", xy=b.pos + b.vel * ARROW_SECONDS, xytext=b.pos,
                         arrowprops=dict(arrowstyle="->", color=INK2, lw=1), zorder=7)
         label = str(b.id)
         if b.id in planned:
@@ -139,7 +159,11 @@ def draw_field(ax, world: World, overlay=None, show_map: bool = False) -> None:
             bits.append("committed")
     if world.finished:
         bits.append("FINISHED" if world.reached_target else "TIMED OUT")
-    ax.set_title("    ".join(bits), loc="left", fontsize=10, color=INK)
+    second = f"refinement {'on' if cfg.planner.refine else 'off'} (t)"
+    if world.plan is not None:
+        # the plan's time counts from when it was made
+        second += f"    planned arrival at {world.plan_t0 + world.plan.total_time:.2f} s"
+    ax.set_title("    ".join(bits) + "\n" + second, loc="left", fontsize=10, color=INK)
     note = ("orange = ball (arrow = velocity, hatched = was knocked, dark ring = in the plan)    "
             "blue = robot and planned path, thick edge = collector")
     if show_map:
@@ -280,6 +304,9 @@ class App:
     def __init__(self, cfg_path: str, speed: float = 1.0):
         import matplotlib.pyplot as plt
         self.plt = plt
+        # matplotlib has its own shortcuts on some of the keys used here
+        for name in [n for n in plt.rcParams if n.startswith("keymap.")]:
+            plt.rcParams[name] = [k for k in plt.rcParams[name] if k not in ("left", "right", "r", "l", "g", "v")]
         self.cfg_path = cfg_path
         self.world = World(config.load(cfg_path))
         self.speed = speed
@@ -291,37 +318,82 @@ class App:
         self.fig, self.axes = make_figure(plt)
         self.grid_fig = None
         self.fig.canvas.mpl_connect("key_press_event", self.on_key)
+        self.fig.canvas.mpl_connect("key_release_event", self.on_key_release)
         self.fig.canvas.mpl_connect("button_press_event", self.on_click)
+        self.fig.canvas.mpl_connect("motion_notify_event", self.on_motion)
+        self.fig.canvas.mpl_connect("button_release_event", self.on_release)
+        self.history = collections.deque(maxlen=6000)   # one snapshot per sim step, for stepping back
+        self.drag_id = None       # ball being dragged; the sim holds still meanwhile
+        self.drag_moved = False
+        self.drag_vel = False     # this drag sets the ball's velocity instead of moving it
+        self.v_down = False
+        self.v_up_at = -1.0
         self.frame_dt = 0.05
         self.timer = self.fig.canvas.new_timer(interval=int(self.frame_dt * 1000))
         self.timer.add_callback(self.tick)
 
     def redraw(self) -> None:
         self.rows = draw_all(self.axes, self.world, self.overlay, self.show_map, self.selected)
+        if self.drag_id is not None and self.drag_vel:
+            ball = next((b for b in self.world.balls if b.id == self.drag_id), None)
+            if ball is not None:
+                speed = float(np.hypot(*ball.vel))
+                self.axes[0].annotate(f"{speed / INCHES_PER_METRE:.2f} m/s ({speed:.0f} in/s)", ball.pos,
+                                      xytext=(5, -16), textcoords="offset points", fontsize=9, color=INK, zorder=10)
         self.fig.canvas.draw_idle()
 
     def advance(self, seconds: float) -> None:
         steps = max(1, int(round(seconds / self.world.cfg.sim.dt)))
         before = self.world.result
         for _ in range(steps):
+            if self.world.finished:
+                break
+            self.history.append(self.world.snapshot())
             if not self.world.step():
                 break
         if self.world.result is not before:
             self.overlay, self.selected = None, None
 
+    def rewind(self, steps: int) -> None:
+        before = self.world.result
+        for _ in range(steps):
+            if not self.history:
+                break
+            self.world.restore(self.history.pop())
+        if self.world.result is not before:
+            self.overlay, self.selected = None, None
+
     def tick(self) -> None:
-        if not self.paused and not self.world.finished:
+        if not self.paused and not self.world.finished and self.drag_id is None:
             self.advance(self.frame_dt * self.speed)
             self.redraw()
 
+    def on_key_release(self, event) -> None:
+        if event.key in ("v", "V"):
+            self.v_down, self.v_up_at = False, time.monotonic()
+
+    def v_held(self) -> bool:
+        # a held key can repeat as quick release / press pairs, so a release
+        # only counts once it has lasted a moment
+        return self.v_down or time.monotonic() - self.v_up_at < 0.08
+
     def on_key(self, event) -> None:
         w = self.world
+        if event.key in ("v", "V"):
+            self.v_down = True
+            return
         if event.key == " ":
             self.paused = not self.paused
-        elif event.key == "right":
-            self.advance(w.cfg.sim.dt)
+        elif event.key in ("right", "shift+right"):
+            self.paused = True
+            self.advance(w.cfg.sim.dt * (10 if "shift" in event.key else 1))
+        elif event.key in ("left", "shift+left"):
+            self.paused = True
+            self.rewind(10 if "shift" in event.key else 1)
         elif event.key == "r":
+            self.history.clear()
             w.reset()
+            w.replan()
             self.overlay, self.selected = None, None
         elif event.key == "l":
             try:
@@ -329,6 +401,9 @@ class App:
                 print("reloaded", self.cfg_path)
             except Exception as exc:  # keep the window alive on a typo in the JSON
                 print("reload failed:", exc)
+        elif event.key == "t":
+            w.set_refine(not w.cfg.planner.refine)
+            self.overlay, self.selected = None, None
         elif event.key == "m":
             self.show_map = not self.show_map
         elif event.key == "g":
@@ -341,13 +416,64 @@ class App:
         elif event.key == "e":
             if w.plan is not None:
                 with open("plan_export.json", "w") as fh:
-                    json.dump(w.plan.export(w.cfg.planner.target_spacing), fh, indent=1)
+                    json.dump(w.plan.export(w.cfg.planner.target_spacing, w.cfg.field.size), fh, indent=1)
                 print("wrote plan_export.json")
         else:
             return
         self.redraw()
 
+    def on_field_press(self, event) -> None:
+        w = self.world
+        pos = (event.xdata, event.ydata)
+        ball = w.ball_at(pos)
+        if event.button == 3:
+            if ball is not None:
+                w.remove_ball(ball.id)
+        elif event.button == 1:
+            if ball is not None:
+                self.drag_id, self.drag_moved, self.drag_vel = ball.id, False, self.v_held()
+                return
+            if self.v_held():
+                return      # missed the ball: do not drop a new one
+            w.add_ball(pos)
+        else:
+            return
+        self.overlay, self.selected = None, None
+        self.redraw()
+
+    def on_motion(self, event) -> None:
+        if self.drag_id is None or event.inaxes is not self.axes[0] or event.xdata is None:
+            return
+        mouse = np.array([event.xdata, event.ydata])
+        if self.drag_vel:
+            ball = next((b for b in self.world.balls if b.id == self.drag_id), None)
+            if ball is None:
+                return
+            arrow = mouse - ball.pos
+            if float(np.hypot(*arrow)) < self.world.cfg.ball.radius:
+                arrow = np.zeros(2)      # let go on the ball itself: stop it
+            changed = self.world.set_ball_velocity(self.drag_id, arrow / ARROW_SECONDS, replan=False)
+        else:
+            changed = self.world.move_ball(self.drag_id, mouse, replan=False)
+        if changed:
+            self.drag_moved = True
+            self.redraw()
+
+    def on_release(self, event) -> None:
+        if self.drag_id is None:
+            return
+        self.drag_id = None
+        if self.drag_moved:
+            self.world.balls_edited()
+            self.overlay, self.selected = None, None
+        self.redraw()
+
     def on_click(self, event) -> None:
+        if self.fig.canvas.toolbar is not None and self.fig.canvas.toolbar.mode:
+            return  # zoom / pan tool is active
+        if event.inaxes is self.axes[0] and event.xdata is not None:
+            self.on_field_press(event)
+            return
         if event.inaxes is not self.axes[1] or event.ydata is None:
             return
         i = int(round(-event.ydata))
