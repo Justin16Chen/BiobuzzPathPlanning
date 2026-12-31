@@ -29,6 +29,8 @@ robot replans as soon as you finish.
 
 MOUSE, ON THE CANDIDATE ORDERS CHART (top right)
 ------------------------------------------------
+Only when "show_bar_graph" is true in the JSON's viewer section.
+
     Left-click a row             Draw that order's path on the field (dashed).
                                  Rows marked "estimate only" have no path.
     Left-click empty space       Remove the drawn path.

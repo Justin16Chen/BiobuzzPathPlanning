@@ -25,8 +25,8 @@ python3 -m pytest -q                                          # tests
 
 Viewer keys: `space` pause, `right` / `left` step forwards / backwards (`shift` for 10 steps), `r` restart, `l` reload the JSON
 and replan the current moment, `t` refinement on/off, `g` refinement grid, `m` travel-time map,
-`e` write the current plan to `plan_export.json`. Click a row in the candidate
-chart to draw that candidate on the field.
+`e` write the current plan to `plan_export.json`. With
+`show_bar_graph` on, click a row in the candidate chart to draw that candidate on the field.
 
 Mouse on the field: drag a ball to move it, hold `v` and drag a ball to set its
 velocity arrow, left click empty space to add a
@@ -162,6 +162,10 @@ acceleration ramp.
 **sim**: `dt`, `true_decel` (the real ball deceleration, different from
 `model_decel` on purpose), `replan_only_on_pickup` (default
 true), `replan_period` (only used when that is false), `knock_cooldown`.
+
+**viewer**: `show_bar_graph` (candidate orders) and `show_speed_chart` (planned
+speed and its limits) show or hide the two charts on the right. Both are off by
+default. After changing them, press `l` in the viewer or restart it.
 
 **ball**: `radius`, `wall_restitution`, `robot_restitution`.
 

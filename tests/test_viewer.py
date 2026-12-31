@@ -71,3 +71,60 @@ def test_v_click_that_misses_does_not_add_a_ball(app):
     app.on_key(key("v"))
     drag(app, (40, 100), (50, 100))
     assert len(app.world.balls) == 2
+
+
+# ---- what gets redrawn ----------------------------------------------------
+def count_draws(app):
+    n = []
+    app.fig.canvas.mpl_connect("draw_event", lambda e: n.append(1))
+    return n
+
+
+def pixels(app):
+    return np.asarray(app.fig.canvas.buffer_rgba()).astype(int)
+
+
+def set_viewer(app, **options):
+    raw = json.loads(open(app.cfg_path).read())
+    raw["viewer"] = options
+    with open(app.cfg_path, "w") as fh:
+        json.dump(raw, fh)
+    app.on_key(key("l"))
+
+
+@pytest.mark.parametrize("charts", [False, True])
+def test_dragging_does_not_redraw_the_whole_figure(app, charts):
+    set_viewer(app, show_bar_graph=charts, show_speed_chart=charts)
+    draws = count_draws(app)
+    app.on_click(mouse(app, 72, 72))
+    for y in range(73, 90):
+        app.on_motion(mouse(app, 72, y))
+    assert not draws
+
+
+def test_deleting_does_not_redraw_the_whole_figure_without_charts(app):
+    draws = count_draws(app)
+    app.on_click(mouse(app, 72, 72, button=3))
+    assert len(app.world.balls) == 1 and not draws
+
+
+@pytest.mark.parametrize("charts", [False, True])
+def test_the_fast_redraw_looks_like_a_full_one(app, charts):
+    set_viewer(app, show_bar_graph=charts, show_speed_chart=charts)
+    drag(app, (72, 72), (40, 90))
+    app.on_click(mouse(app, 102, 102, button=3))
+    app.advance(0.4)
+    app.redraw()
+    fast = pixels(app)
+    app.fig.canvas.draw()
+    assert np.array_equal(fast, pixels(app))
+
+
+def test_viewer_options_show_and_hide_the_charts(app):
+    assert app.axes[1] is None and app.axes[2] is None and len(app.fig.axes) == 1
+    set_viewer(app, show_bar_graph=True, show_speed_chart=False)
+    assert app.axes[1] is not None and app.axes[2] is None and app.rows
+    set_viewer(app, show_bar_graph=False, show_speed_chart=True)
+    assert app.axes[1] is None and app.axes[2] is not None
+    set_viewer(app, show_bar_graph=True, show_speed_chart=True)
+    assert len(app.fig.axes) == 3

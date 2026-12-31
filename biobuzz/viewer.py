@@ -4,8 +4,9 @@
     python -m biobuzz.viewer config/default.json --save frame.png --at 2.0
     python -m biobuzz.viewer config/default.json --grid grid.png --at 0.5
 
-Window layout: the field on the left, the ranked candidate orders top right,
-the speed profile with its caps bottom right.
+Window layout: the field on the left. On the right, if switched on in the
+JSON's viewer section, the ranked candidate orders (show_bar_graph) and the
+speed profile with its caps (show_speed_chart).
 
 Keys:
     space   pause / resume
@@ -77,9 +78,12 @@ def order_label(order) -> str:
 
 # --------------------------------------------------------------------------
 # field
+#
+# Each panel is split in two: what stays the same from frame to frame, and what
+# moves. The window redraws only the second part on most frames.
 # --------------------------------------------------------------------------
-def draw_field(ax, world: World, overlay=None, show_map: bool = False) -> None:
-    from matplotlib.patches import Circle, Polygon, Rectangle
+def draw_field_static(ax, world: World, show_map: bool = False) -> None:
+    from matplotlib.patches import Rectangle
     cfg = world.cfg
     size = cfg.field.size
     grid = world.planner.grid
@@ -114,8 +118,20 @@ def draw_field(ax, world: World, overlay=None, show_map: bool = False) -> None:
     ax.plot(*target, marker="*", ms=16, color=INK, zorder=4, linestyle="none")
     ax.annotate("target", target, xytext=(8, 8), textcoords="offset points", fontsize=8, color=INK)
 
+    note = ("orange = ball (arrow = velocity, hatched = was knocked, dark ring = in the plan)\n"
+            "blue = robot and planned path, thick edge = collector")
+    if show_map:
+        note += "    travel-time map: darker = longer to reach from the robot"
+    ax.set_xlabel(note, fontsize=7, color=INK2)
+
+
+def draw_field_moving(ax, world: World, overlay=None) -> list:
+    """Robot, balls, paths and the status text. Returns the artists."""
+    from matplotlib.patches import Circle, Polygon
+    cfg = world.cfg
+    out = []
     trail = np.array(world.trail)
-    ax.plot(trail[:, 0], trail[:, 1], color=INK2, lw=1, zorder=2)
+    out += ax.plot(trail[:, 0], trail[:, 1], color=INK2, lw=1, zorder=2)
 
     plan = world.plan
     planned = {}
@@ -123,32 +139,33 @@ def draw_field(ax, world: World, overlay=None, show_map: bool = False) -> None:
         tau = world.t - world.plan_t0
         sm = plan.samples
         ahead = sm.t >= tau
-        ax.plot(sm.xy[ahead, 0], sm.xy[ahead, 1], color=BLUE, lw=2, zorder=5)
+        out += ax.plot(sm.xy[ahead, 0], sm.xy[ahead, 1], color=BLUE, lw=2, zorder=5)
         planned = {b: (i + 1, c) for i, (b, _, c) in enumerate(plan.collected)}
     if overlay is not None and overlay.samples is not None:
-        ax.plot(overlay.samples.xy[:, 0], overlay.samples.xy[:, 1], color=AQUA, lw=2, ls="--", zorder=6)
+        out += ax.plot(overlay.samples.xy[:, 0], overlay.samples.xy[:, 1], color=AQUA, lw=2, ls="--", zorder=6)
 
     r = cfg.ball.radius
     for b in world.balls:
         if b.state == "collected":
-            ax.add_patch(Circle(b.pos, r, facecolor="none", edgecolor=REJECTED, lw=1, zorder=4))
+            out.append(ax.add_patch(Circle(b.pos, r, facecolor="none", edgecolor=REJECTED, lw=1, zorder=4)))
             continue
         knocked = b.knocks > 0
-        ax.add_patch(Circle(b.pos, r, facecolor="white" if knocked else ORANGE,
+        out.append(ax.add_patch(Circle(b.pos, r, facecolor="white" if knocked else ORANGE,
                             edgecolor=INK if b.id in planned else ORANGE,
-                            lw=2 if b.id in planned else 1.5, hatch="xxx" if knocked else None, zorder=7))
+                            lw=2 if b.id in planned else 1.5, hatch="xxx" if knocked else None, zorder=7)))
         speed = float(np.hypot(*b.vel))
         if speed > 0.5:
-            ax.annotate("", xy=b.pos + b.vel * ARROW_SECONDS, xytext=b.pos,
-                        arrowprops=dict(arrowstyle="->", color=INK2, lw=1), zorder=7)
+            out.append(ax.annotate("", xy=b.pos + b.vel * ARROW_SECONDS, xytext=b.pos,
+                                   arrowprops=dict(arrowstyle="->", color=INK2, lw=1), zorder=7))
         label = str(b.id)
         if b.id in planned:
             label += f"  #{planned[b.id][0]}  conf {planned[b.id][1]:.2f}"
-        ax.annotate(label, b.pos, xytext=(5, 5), textcoords="offset points", fontsize=8, color=INK, zorder=9)
+        out.append(ax.annotate(label, b.pos, xytext=(5, 5), textcoords="offset points",
+                               fontsize=8, color=INK, zorder=9))
 
     corners = geo.robot_corners(world.robot.pos, world.robot.heading, cfg.robot.length, cfg.robot.width)
-    ax.add_patch(Polygon(corners, closed=True, facecolor=BLUE, alpha=0.25, edgecolor=BLUE, lw=1.5, zorder=8))
-    ax.plot(corners[:2, 0], corners[:2, 1], color=INK, lw=4, solid_capstyle="butt", zorder=9)  # the collector
+    out.append(ax.add_patch(Polygon(corners, closed=True, facecolor=BLUE, alpha=0.25, edgecolor=BLUE, lw=1.5, zorder=8)))
+    out += ax.plot(corners[:2, 0], corners[:2, 1], color=INK, lw=4, solid_capstyle="butt", zorder=9)  # the collector
 
     left = cfg.scenario.max_time - world.t
     bits = [f"t = {world.t:.2f} s", f"time left {left:.2f} s", f"held {world.held}/{cfg.robot.capacity}"]
@@ -163,12 +180,10 @@ def draw_field(ax, world: World, overlay=None, show_map: bool = False) -> None:
     if world.plan is not None:
         # the plan's time counts from when it was made
         second += f"    planned arrival at {world.plan_t0 + world.plan.total_time:.2f} s"
-    ax.set_title("    ".join(bits) + "\n" + second, loc="left", fontsize=10, color=INK)
-    note = ("orange = ball (arrow = velocity, hatched = was knocked, dark ring = in the plan)    "
-            "blue = robot and planned path, thick edge = collector")
-    if show_map:
-        note = "travel-time map: darker = longer to reach from the robot    " + note
-    ax.set_xlabel(note, fontsize=7, color=INK2)
+    # not ax.set_title: this changes every frame, the axes around it do not
+    out.append(ax.annotate("    ".join(bits) + "\n" + second, (0, 1), xycoords="axes fraction", xytext=(0, 6),
+                           textcoords="offset points", va="bottom", fontsize=10, color=INK, zorder=9))
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -211,7 +226,7 @@ def draw_rows(ax, world: World, selected: int | None = None) -> list:
 # --------------------------------------------------------------------------
 # speed profile
 # --------------------------------------------------------------------------
-def draw_profile(ax, world: World) -> None:
+def draw_profile_static(ax, world: World) -> None:
     ax.clear()
     _style(ax, "Planned speed and what limits it")
     plan = world.plan
@@ -224,8 +239,6 @@ def draw_profile(ax, world: World) -> None:
     for name, key, colour in series:
         ax.plot(sm.s, np.minimum(plan.caps[key], top * 2), color=colour, lw=1.3, label=name + " cap")
     ax.plot(sm.s, sm.v, color=BLUE, lw=2.5, label="planned speed")
-    tau = world.t - world.plan_t0
-    ax.axvline(float(np.interp(tau, sm.t, sm.s)), color=INK, lw=1, ls=":")
     for t_end in plan.leg_end_time[:-1]:
         ax.axvline(float(np.interp(t_end, sm.t, sm.s)), color=GRID, lw=1)
     ax.set_ylim(0, top * 1.3)   # headroom for the legend
@@ -234,6 +247,15 @@ def draw_profile(ax, world: World) -> None:
     ax.set_ylabel("in/s", fontsize=8, color=INK2)
     ax.grid(axis="y", color=GRID, lw=0.6)
     ax.legend(fontsize=7, ncol=3, frameon=False, loc="upper center", bbox_to_anchor=(0.5, 1.0))
+
+
+def draw_profile_moving(ax, world: World) -> list:
+    """The dotted line at the robot's current place. Returns the artists."""
+    plan = world.plan
+    if plan is None or plan.samples is None or plan.caps is None:
+        return []
+    sm = plan.samples
+    return [ax.axvline(float(np.interp(world.t - world.plan_t0, sm.t, sm.s)), color=INK, lw=1, ls=":")]
 
 
 # --------------------------------------------------------------------------
@@ -286,18 +308,44 @@ def draw_refinement_grid(fig, world: World):
 # --------------------------------------------------------------------------
 # app
 # --------------------------------------------------------------------------
-def make_figure(plt):
-    fig = plt.figure(figsize=(15, 8.2), facecolor="white")
-    gs = fig.add_gridspec(2, 2, width_ratios=[1.15, 1.0], height_ratios=[1.25, 1.0],
-                          left=0.04, right=0.985, top=0.95, bottom=0.07, wspace=0.22, hspace=0.3)
-    return fig, (fig.add_subplot(gs[:, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[1, 1]))
+def layout(fig, viewer) -> tuple:
+    """(Re)build the axes: (field, bar graph, speed chart). A chart that is
+    switched off is None, and the other panels take its space."""
+    fig.clear()
+    shown = [viewer.show_bar_graph, viewer.show_speed_chart]
+    if not any(shown):
+        fig.set_size_inches(8.4, 8.8, forward=True)
+        gs = fig.add_gridspec(1, 1, left=0.06, right=0.98, top=0.93, bottom=0.08)
+        return fig.add_subplot(gs[0, 0]), None, None
+    fig.set_size_inches(15, 8.2, forward=True)
+    gs = fig.add_gridspec(sum(shown), 2, width_ratios=[1.15, 1.0], height_ratios=[1.25, 1.0][:sum(shown)],
+                          left=0.04, right=0.985, top=0.93, bottom=0.08, wspace=0.22, hspace=0.3)
+    field = fig.add_subplot(gs[:, 0])
+    bars = fig.add_subplot(gs[0, 1]) if shown[0] else None
+    speed = fig.add_subplot(gs[-1, 1]) if shown[1] else None
+    return field, bars, speed
 
 
-def draw_all(axes, world: World, overlay=None, show_map: bool = False, selected=None) -> list:
-    draw_field(axes[0], world, overlay, show_map)
-    rows = draw_rows(axes[1], world, selected)
-    draw_profile(axes[2], world)
-    return rows
+def make_figure(plt, viewer):
+    fig = plt.figure(facecolor="white")
+    return fig, layout(fig, viewer)
+
+
+def draw_moving(axes, world: World, overlay=None) -> list:
+    artists = draw_field_moving(axes[0], world, overlay)
+    if axes[2] is not None:
+        artists += draw_profile_moving(axes[2], world)
+    return artists
+
+
+def draw_all(axes, world: World, overlay=None, show_map: bool = False, selected=None) -> None:
+    """Everything at once, for a single picture."""
+    draw_field_static(axes[0], world, show_map)
+    if axes[1] is not None:
+        draw_rows(axes[1], world, selected)
+    if axes[2] is not None:
+        draw_profile_static(axes[2], world)
+    draw_moving(axes, world, overlay)
 
 
 class App:
@@ -315,8 +363,12 @@ class App:
         self.overlay = None
         self.selected = None
         self.rows: list = []
-        self.fig, self.axes = make_figure(plt)
+        self.fig, self.axes = make_figure(plt, self.world.cfg.viewer)
         self.grid_fig = None
+        self.moving: list = []        # artists redrawn on every frame
+        self.background = None        # picture of everything else; None = out of date
+        self.field_key = self.chart_key = None      # what the static parts were drawn from
+        self.fig.canvas.mpl_connect("draw_event", self.on_draw)
         self.fig.canvas.mpl_connect("key_press_event", self.on_key)
         self.fig.canvas.mpl_connect("key_release_event", self.on_key_release)
         self.fig.canvas.mpl_connect("button_press_event", self.on_click)
@@ -333,14 +385,78 @@ class App:
         self.timer.add_callback(self.tick)
 
     def redraw(self) -> None:
-        self.rows = draw_all(self.axes, self.world, self.overlay, self.show_map, self.selected)
+        """Show the current state. The static parts are drawn again only if
+        what they show has changed; otherwise the moving parts are painted over
+        a saved picture of them, which is many times faster."""
+        w = self.world
+        # the travel-time map starts at the robot, so it changes as that moves
+        field_key = (w.cfg, self.show_map, tuple(w.robot.pos) if self.show_map else None)
+        if self._changed(self.field_key, field_key):
+            self.field_key = field_key
+            self._forget_moving()
+            draw_field_static(self.axes[0], w, self.show_map)
+            self.background = None
+        chart_key = (w.cfg, w.result, self.selected)
+        if self._changed(self.chart_key, chart_key):
+            self.chart_key = chart_key
+            self._forget_moving()
+            if self.axes[1] is not None:
+                self.rows = draw_rows(self.axes[1], w, self.selected)
+                self.background = None
+            if self.axes[2] is not None:
+                draw_profile_static(self.axes[2], w)
+                self.background = None
+
+        self._forget_moving()
+        self.moving = draw_moving(self.axes, w, self.overlay)
         if self.drag_id is not None and self.drag_vel:
-            ball = next((b for b in self.world.balls if b.id == self.drag_id), None)
+            ball = next((b for b in w.balls if b.id == self.drag_id), None)
             if ball is not None:
                 speed = float(np.hypot(*ball.vel))
-                self.axes[0].annotate(f"{speed / INCHES_PER_METRE:.2f} m/s ({speed:.0f} in/s)", ball.pos,
-                                      xytext=(5, -16), textcoords="offset points", fontsize=9, color=INK, zorder=10)
-        self.fig.canvas.draw_idle()
+                self.moving.append(self.axes[0].annotate(
+                    f"{speed / INCHES_PER_METRE:.2f} m/s ({speed:.0f} in/s)", ball.pos,
+                    xytext=(5, -16), textcoords="offset points", fontsize=9, color=INK, zorder=10))
+        canvas = self.fig.canvas
+        if canvas.supports_blit:
+            for a in self.moving:
+                a.set_animated(True)      # leaves them out of the full draw; on_draw adds them
+        if self.background is None or not canvas.supports_blit:
+            canvas.draw_idle()
+            return
+        canvas.restore_region(self.background)
+        self._paint_moving()
+        canvas.blit(self.fig.bbox)
+
+    @staticmethod
+    def _changed(old, new) -> bool:
+        # compared by identity first: configs and plans hold arrays, which have no plain ==
+        return old is None or any(a is not b and (not isinstance(b, (bool, int, tuple)) or a != b)
+                                  for a, b in zip(old, new))
+
+    def _forget_moving(self) -> None:
+        for a in self.moving:
+            a.remove()
+        self.moving = []
+
+    def _paint_moving(self) -> None:
+        for a in sorted(self.moving, key=lambda a: a.get_zorder()):
+            a.axes.draw_artist(a)
+
+    def on_draw(self, event) -> None:
+        """After any full draw (also a resize, zoom or pan): save the static
+        picture, then add the moving parts."""
+        canvas = self.fig.canvas
+        if not canvas.supports_blit or canvas.is_saving():
+            return
+        self.background = canvas.copy_from_bbox(self.fig.bbox)
+        self._paint_moving()
+
+    def relayout(self) -> None:
+        """Rebuild the panels after the viewer options changed."""
+        self._forget_moving()
+        self.axes = layout(self.fig, self.world.cfg.viewer)
+        self.rows = []
+        self.field_key = self.chart_key = self.background = None
 
     def advance(self, seconds: float) -> None:
         steps = max(1, int(round(seconds / self.world.cfg.sim.dt)))
@@ -397,7 +513,10 @@ class App:
             self.overlay, self.selected = None, None
         elif event.key == "l":
             try:
+                shown = w.cfg.viewer
                 w.apply_config(config.load(self.cfg_path))
+                if w.cfg.viewer != shown:
+                    self.relayout()
                 print("reloaded", self.cfg_path)
             except Exception as exc:  # keep the window alive on a typo in the JSON
                 print("reload failed:", exc)
@@ -466,7 +585,7 @@ class App:
         if self.drag_moved:
             self.world.balls_edited()
             self.overlay, self.selected = None, None
-        self.redraw()
+            self.redraw()
 
     def on_click(self, event) -> None:
         if self.fig.canvas.toolbar is not None and self.fig.canvas.toolbar.mode:
@@ -510,7 +629,7 @@ def main(argv=None) -> None:
         while world.t < args.at and world.step():
             pass
         if args.save:
-            fig, axes = make_figure(plt)
+            fig, axes = make_figure(plt, world.cfg.viewer)
             draw_all(axes, world, show_map=args.map)
             fig.savefig(args.save, dpi=110)
             print("saved", args.save)

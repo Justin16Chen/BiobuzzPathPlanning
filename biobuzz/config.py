@@ -147,6 +147,12 @@ class SimParams:
 
 
 @dataclass
+class ViewerParams:
+    show_bar_graph: bool = False         # candidate orders, top right
+    show_speed_chart: bool = False       # planned speed and its limits, bottom right
+
+
+@dataclass
 class Config:
     field: Field
     robot: Robot
@@ -154,6 +160,7 @@ class Config:
     scenario: Scenario
     planner: PlannerParams
     sim: SimParams
+    viewer: ViewerParams = field(default_factory=ViewerParams)
     raw: dict = None
     path: str | None = None
 
@@ -239,8 +246,9 @@ def from_dict(raw: dict, path: str | None = None) -> Config:
         raise ValueError("planner.strategy must be 'enumerate' or 'greedy'")
 
     sim = SimParams(**_strip(raw.get("sim", {})))
+    viewer = ViewerParams(**_strip(raw.get("viewer", {})))
     return Config(field=fld, robot=robot, ball=ball, scenario=scenario,
-                  planner=planner, sim=sim, raw=raw, path=path)
+                  planner=planner, sim=sim, viewer=viewer, raw=raw, path=path)
 
 
 def load(path: str | Path) -> Config:
