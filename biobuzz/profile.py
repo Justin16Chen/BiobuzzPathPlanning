@@ -35,7 +35,7 @@ class Profile:
 
 def _gradient(f: np.ndarray, h: np.ndarray) -> np.ndarray:
     """np.gradient(f, s) with h = np.diff(s), without its argument handling."""
-    slope = np.diff(f) / h
+    slope = (f[1:] - f[:-1]) / h
     out = np.empty(len(f))
     out[0], out[-1] = slope[0], slope[-1]
     out[1:-1] = (h[1:] * slope[:-1] + h[:-1] * slope[1:]) / (h[:-1] + h[1:])
@@ -45,68 +45,68 @@ def _gradient(f: np.ndarray, h: np.ndarray) -> np.ndarray:
 def compute_profile(robot, s: np.ndarray, tangent: np.ndarray, kappa: np.ndarray,
                     heading: np.ndarray, v0: float, zero_idx=(), stop_at_end: bool = True) -> Profile:
     n = len(s)
-    fwd = np.stack([np.cos(heading), np.sin(heading)], axis=1)
-    dot = np.clip(np.einsum("ij,ij->i", tangent, fwd), -1.0, 1.0)
+    dot = tangent[:, 0] * np.cos(heading) + tangent[:, 1] * np.sin(heading)   # np.interp holds the ends past +-1
     v_dir = robot.max_speed(dot)
     a_dir = robot.max_accel(dot)
 
     if n > 1:
-        gaps = np.diff(s)
+        gaps = s[1:] - s[:-1]
         dth = _gradient(heading, gaps)
         d2th = _gradient(dth, gaps)
     else:
+        gaps = np.zeros(0)
         dth = np.zeros(n)
         d2th = np.zeros(n)
 
     cap_spin = v_dir / (1.0 + v_dir * np.abs(dth) / robot.max_spin)
-    with np.errstate(divide="ignore"):
-        cap_corner = np.sqrt(a_dir / np.maximum(np.abs(kappa), 1e-9))
-        cap_spin_accel = np.sqrt(robot.spin_accel / np.maximum(np.abs(d2th), 1e-9))
+    abs_kappa = np.abs(kappa)
+    cap_corner = np.sqrt(a_dir / np.maximum(abs_kappa, 1e-9))
+    cap_spin_accel = np.sqrt(robot.spin_accel / np.maximum(np.abs(d2th), 1e-9))
     vmax = np.minimum(np.minimum(v_dir, cap_spin), np.minimum(cap_corner, cap_spin_accel))
 
-    v = vmax.tolist()
-    v[0] = min(max(v0, 0.0), v[0])
+    # The passes work on w = v^2, which saves a square root per sample.
+    w = (vmax * vmax).tolist()
+    w[0] = min(max(v0, 0.0) ** 2, w[0])
     for i in zero_idx:
-        v[i] = 0.0
+        w[i] = 0.0
     if stop_at_end:
-        v[-1] = 0.0
-    ds = np.diff(s).tolist()
-    a = a_dir.tolist()
-    k = np.abs(kappa).tolist()
+        w[-1] = 0.0
+    ds2 = (2.0 * gaps).tolist()
+    a_sq = a_dir * a_dir
+    budget = a_sq.tolist()
+    floor = (MIN_TANGENT_SHARE * MIN_TANGENT_SHARE * a_sq).tolist()
+    k_sq = (abs_kappa * abs_kappa).tolist()
 
     # forward pass (accelerating) then backward pass (braking); the tangential
     # acceleration is what is left of the budget after cornering, with a floor
-    share = MIN_TANGENT_SHARE
     sqrt = math.sqrt
+    wi = w[0]
     for i in range(n - 1):
-        vi, ai = v[i], a[i]
-        lateral = vi * vi * k[i]
-        rest = ai * ai - lateral * lateral
-        tang = sqrt(rest) if rest > 0 else 0.0
-        if tang < share * ai:
-            tang = share * ai
-        reach = sqrt(vi * vi + 2.0 * tang * ds[i])
-        if reach < v[i + 1]:
-            v[i + 1] = reach
+        rest = budget[i] - wi * wi * k_sq[i]
+        if rest < floor[i]:
+            rest = floor[i]
+        reach = wi + sqrt(rest) * ds2[i]
+        wi = w[i + 1]
+        if reach < wi:
+            wi = w[i + 1] = reach
+    wi = w[-1]
     for i in range(n - 1, 0, -1):
-        vi, ai = v[i], a[i]
-        lateral = vi * vi * k[i]
-        rest = ai * ai - lateral * lateral
-        tang = sqrt(rest) if rest > 0 else 0.0
-        if tang < share * ai:
-            tang = share * ai
-        reach = sqrt(vi * vi + 2.0 * tang * ds[i - 1])
-        if reach < v[i - 1]:
-            v[i - 1] = reach
+        rest = budget[i] - wi * wi * k_sq[i]
+        if rest < floor[i]:
+            rest = floor[i]
+        reach = wi + sqrt(rest) * ds2[i - 1]
+        wi = w[i - 1]
+        if reach < wi:
+            wi = w[i - 1] = reach
 
     # Time per step. A step also cannot be quicker than the robot can turn
     # through its heading change, which matters when a big turn is squeezed into
     # a short distance (the robot then nearly turns on the spot).
-    v_arr = np.array(v)
-    d_heading = np.diff(heading)
+    v_arr = np.sqrt(np.array(w))
+    d_heading = heading[1:] - heading[:-1]
     if n > 1:
         vs = v_arr[:-1] + v_arr[1:]
-        step = np.where(vs > 1e-9, 2.0 * np.diff(s) / np.maximum(vs, 1e-9), 0.0)
+        step = np.where(vs > 1e-9, 2.0 * gaps / np.maximum(vs, 1e-9), 0.0)
         dt = np.maximum(step, np.abs(d_heading) / robot.max_spin)
         t_arr = np.concatenate([[0.0], np.cumsum(dt)])
     else:

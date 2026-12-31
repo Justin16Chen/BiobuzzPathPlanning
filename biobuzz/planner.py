@@ -247,13 +247,13 @@ _STEPS: dict = {}
 def _ease(s: np.ndarray, begin: float, length: float, ramp_dist: float, ramp_in: bool) -> np.ndarray:
     """0 before `begin`, 1 after begin + length, rising at an even rate between
     with short ramps at the ends (ramp_in False: already turning, no first ramp)."""
-    u = np.clip((s - begin) / length, 0.0, 1.0)
+    u = np.minimum(np.maximum((s - begin) / length, 0.0), 1.0)
     ramp = min(ramp_dist / length, 1.0 / 3.0)
     rate = np.minimum(1.0, (1.0 - u) / ramp)
     if ramp_in:
         rate = np.minimum(rate, u / ramp)
     rate = np.maximum(rate, 0.0)
-    frac = np.concatenate([[0.0], np.cumsum(0.5 * (rate[1:] + rate[:-1]) * np.diff(u))])
+    frac = np.concatenate([[0.0], np.cumsum(0.5 * (rate[1:] + rate[:-1]) * (u[1:] - u[:-1]))])
     return frac / frac[-1] if frac[-1] > 1e-12 else (u >= 1.0).astype(float)
 
 
@@ -334,7 +334,7 @@ class Planner:
             return False
         # No point of the body moves further than this between two samples. If
         # that is less than the gaps at both ends it cannot reach a wall.
-        dxy, dh = np.diff(xy, axis=0), np.diff(heading)
+        dxy, dh = xy[1:] - xy[:-1], heading[1:] - heading[:-1]
         travel = np.hypot(dxy[:, 0], dxy[:, 1]) + self.robot.half_diagonal * np.abs(dh)
         close = np.flatnonzero(gap[:-1] + gap[1:] < travel + 2.0 * max(limit, 0.0))
         if len(close) == 0:
@@ -543,9 +543,9 @@ class Planner:
             cp2 = min(cp2, 0.6 * length)
             curve = geo.Bezier(a, a + entry * cp1, b_ - exit_ * cp2, b_)
             # a curve bulges to the outside of a turn; pull it in if that hits something
-            if grid.line_of_sight(a, b_):
-                for _ in range(4):
-                    if not grid.points_blocked(curve.sample(12)[0]).any():
+            if grid.points_blocked(curve.sample(12)[0]).any() and grid.line_of_sight(a, b_):
+                for i_try in range(4):
+                    if i_try and not grid.points_blocked(curve.sample(12)[0]).any():
                         break
                     cp1 *= 0.5
                     cp2 *= 0.5
@@ -743,7 +743,8 @@ class Planner:
         cidx = np.concatenate(cidx)
         ct = np.concatenate(ct)
         lidx = np.concatenate(lidx)
-        seg_len = np.hypot(*np.diff(xy, axis=0).T)
+        step = xy[1:] - xy[:-1]
+        seg_len = np.hypot(step[:, 0], step[:, 1])
         s = np.concatenate([[0.0], np.cumsum(seg_len)])
         for i in range(k):
             if cusp[i]:
@@ -857,7 +858,7 @@ class Planner:
         c_xy, c_h, c_t, c_vel, c_om = xy, heading, t, vel, omega
         c_src = np.arange(len(t))
         if len(t) > 1:
-            sub = np.maximum(1, np.ceil(np.abs(np.diff(heading)) / 0.08).astype(int))
+            sub = np.maximum(1, np.ceil(np.abs(heading[1:] - heading[:-1]) / 0.08).astype(int))
             if sub.max() > 1:
                 seg = np.repeat(np.arange(len(sub)), sub)
                 first_of = np.concatenate([[0], np.cumsum(sub)[:-1]])
@@ -914,9 +915,7 @@ class Planner:
         plan = None
         for _ in range(3 if any_moving else 1):
             ball_pos = {b: ctx.tracks[b].at(times[b]) for b in order}
-            # (with moving balls the contact times are needed for the next pass)
-            plan = self._build(ctx, order, ball_pos, tune, mode, extra_vias,
-                               math.inf if any_moving else give_up_at)
+            plan = self._build(ctx, order, ball_pos, tune, mode, extra_vias, give_up_at)
             if plan.samples is None or not any_moving:
                 break
             shift = 0.0
@@ -925,6 +924,10 @@ class Planner:
                 shift = max(shift, float(np.hypot(*(ctx.tracks[b].at(new_t) - ball_pos[b]))))
                 times[b] = new_t
             if shift < 1.0:
+                break
+            # Too slow, and re-aiming cannot win that much back. (Giving up
+            # skips the contact check, so the times above were the leg ends.)
+            if plan.total_time - 2.0 * len(order) * shift / self.robot.forward_speed >= give_up_at:
                 break
         return plan
 

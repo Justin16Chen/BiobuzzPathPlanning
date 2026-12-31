@@ -9,15 +9,17 @@ import numpy as np
 
 def wrap(a):
     """Wrap an angle (or array) to (-pi, pi]."""
+    if isinstance(a, float):        # the common case, without numpy's overhead
+        return (a + math.pi) % (2 * math.pi) - math.pi
     return (np.asarray(a) + np.pi) % (2 * np.pi) - np.pi
 
 
 def unit(v) -> np.ndarray:
-    v = np.asarray(v, dtype=float)
-    n = math.hypot(v[0], v[1])
+    x, y = float(v[0]), float(v[1])
+    n = math.hypot(x, y)
     if n < 1e-9:
         return np.zeros(2)
-    return v / n
+    return np.array((x / n, y / n))
 
 
 def from_angle(a: float) -> np.ndarray:
@@ -30,8 +32,9 @@ def angle_of(v) -> float:
 
 def angle_between(a, b) -> float:
     """Unsigned angle between two vectors, 0..pi."""
-    a, b = unit(a), unit(b)
-    return math.acos(max(-1.0, min(1.0, float(a @ b))))
+    ax, ay, bx, by = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+    n = math.hypot(ax, ay) * math.hypot(bx, by)
+    return math.acos(max(-1.0, min(1.0, (ax * bx + ay * by) / n))) if n > 1e-18 else 0.5 * math.pi
 
 
 def rotate(v, a: float) -> np.ndarray:
