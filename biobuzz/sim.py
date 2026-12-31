@@ -285,6 +285,14 @@ class World:
         old, old_t0, routine = self.result, self.plan_t0, not self.need_replan
         new = self.planner.plan(self.robot, self.observations(), self.held, time_left,
                                 prev=self.plan, frozen=frozen)
+        # No plan from here stays clear of the walls: keep driving the current
+        # one, which was checked, rather than one that is known to hit.
+        if (not new.plan.valid and old is not None and old.plan.valid
+                and self.t - old_t0 < old.plan.total_time):
+            self.last_plan_t = self.t
+            self.need_replan = False
+            self.plan_ms.append(new.compute_ms)
+            return
         # A routine replan (nothing was collected or knocked) that keeps the
         # same order while no ball is moving, and is not faster than what
         # is left of the current plan changes nothing useful: keep driving the

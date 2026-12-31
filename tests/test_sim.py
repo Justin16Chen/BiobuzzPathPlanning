@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from biobuzz.planner import RobotState
+from biobuzz import config
 from biobuzz.sim import SimBall, World, random_balls
 
 
@@ -259,3 +260,36 @@ def test_run_ends_at_the_target_when_the_aimed_ball_is_missed(make_cfg):
     w.balls[0].pos = np.array([72.0, 130.0])      # gone, without telling the planner
     res = w.run()
     assert res.collected == 0 and res.replans == 1 and res.reached_target and res.met_deadline
+
+
+def test_keeps_the_checked_plan_when_no_new_plan_is_clear(make_cfg):
+    w = World(make_cfg(walls=[], balls=[{"x": 60, "y": 30}, {"x": 100, "y": 90}], start=(20, 20, 0),
+                       target=(72, 125), max_time=20))
+    w.step()
+    kept = w.result
+    assert kept.plan.valid
+    real = w.planner.plan
+
+    def blocked(*args, **kwargs):
+        res = real(*args, **kwargs)
+        res.plan.valid, res.plan.reason = False, "hits wall"
+        return res
+    w.planner.plan = blocked
+    res = w.run()
+    assert w.result is kept
+    assert res.reached_target and res.collected == 2
+
+
+@pytest.mark.parametrize("seed, only_pickups", [(154, False), (188, False), (222, False), (188, True), (265, True)])
+def test_layouts_that_used_to_touch_a_wall(raw, seed, only_pickups):
+    raw["robot"].update(length=15.0, max_spin_deg_s=360.0,
+                        speed_table={"dot": [-1, 0, 1], "speed": [1.5, 1.1, 1.5]},
+                        accel_table={"dot": [-1, 0, 1], "accel": [1.8, 1.35, 1.8]})
+    raw["scenario"].update(start={"x": 0, "y": -55, "heading_deg": 90}, target={"x": 0, "y": 55}, max_time=9.0,
+                           random={"seed": seed, "count": 4, "moving_fraction": 0.75, "max_ball_speed": 0.3})
+    raw["sim"]["replan_only_on_pickup"] = only_pickups
+    w = World(config.from_dict(raw))
+    gap = 99.0
+    while w.step():
+        gap = min(gap, float(w.planner.wall_gap(w.robot.pos, w.robot.heading)[0]))
+    assert w.reached_target and gap > 0 and w.wall_hit_steps == 0

@@ -239,6 +239,7 @@ class _Ctx:
 # --------------------------------------------------------------------------
 _FEASIBLE_OFFSETS = [0.0]
 _MISS = object()
+_WALL_GAP = 0.1       # in, how close the planned path may bring the robot to a wall
 _REFINE_GAIN = 0.3    # s, roughly what refinement saves on a plan
 _STEPS: dict = {}
 
@@ -287,53 +288,61 @@ class Planner:
         self.standoff = self.half_l + self.radius - self.p.overdrive
         # the planner only counts on a pickup that is inside the real limits by a margin
         self.plan_intake_angle = max(self.robot.intake_angle - self.p.intake_angle_margin, math.radians(5.0))
-        thick = min([w.thickness for w in cfg.field.walls], default=2.0)
-        self._perim = self._perimeter_template(max(1.0, 0.75 * thick))
         self._dist_cache: dict = {}
         self.n_evals = 0
 
     # ---- small helpers -----------------------------------------------------
-    def _perimeter_template(self, spacing: float) -> np.ndarray:
-        """Points around the robot outline in the robot frame, close enough
-        together that a wall cannot pass between two of them."""
+    def wall_gap(self, xy: np.ndarray, heading: np.ndarray) -> np.ndarray:
+        """Gap in inches between the robot rectangle and the nearest wall or
+        field edge for each pose; negative if they overlap. Exact for touching
+        or not, and never more than the true distance."""
+        xy = np.atleast_2d(xy)
+        heading = np.atleast_1d(heading)
         hl, hw = self.half_l, self.half_w
-        nx = max(2, int(math.ceil(2 * hl / spacing)) + 1)
-        ny = max(2, int(math.ceil(2 * hw / spacing)) + 1)
-        xs = np.linspace(-hl, hl, nx)
-        ys = np.linspace(-hw, hw, ny)
-        pts = ([(x, hw) for x in xs] + [(x, -hw) for x in xs]
-               + [(hl, y) for y in ys[1:-1]] + [(-hl, y) for y in ys[1:-1]])
-        return np.array(pts)
+        x, y = xy[:, 0], xy[:, 1]
+        c, s = np.cos(heading), np.sin(heading)
+        ac, as_ = np.abs(c), np.abs(s)
+        ex, ey = ac * hl + as_ * hw, as_ * hl + ac * hw      # half extents along the field axes
+        size = self.field_size
+        gap = np.minimum(np.minimum(x, size - x) - ex, np.minimum(y, size - y) - ey)
+        for xmin, ymin, xmax, ymax in self.rects:
+            # two rectangles are apart if they are apart along the direction
+            # of any of their sides
+            wx, wy = 0.5 * (xmax - xmin), 0.5 * (ymax - ymin)
+            dx, dy = 0.5 * (xmin + xmax) - x, 0.5 * (ymin + ymax) - y
+            field_axes = np.maximum(np.abs(dx) - ex - wx, np.abs(dy) - ey - wy)
+            robot_axes = np.maximum(np.abs(c * dx + s * dy) - hl - ac * wx - as_ * wy,
+                                    np.abs(c * dy - s * dx) - hw - as_ * wx - ac * wy)
+            gap = np.minimum(gap, np.maximum(field_axes, robot_axes))
+        return gap
 
     def body_hits_wall(self, xy: np.ndarray, heading: np.ndarray) -> np.ndarray:
         """For each pose, True if the robot rectangle leaves the field or
-        overlaps a wall."""
-        xy = np.atleast_2d(xy)
-        heading = np.atleast_1d(heading)
-        if len(xy) > 4:
-            # poses whose centre is further than the half-diagonal from
-            # everything cannot touch; check the rest exactly
-            reach = self.robot.half_diagonal + 1e-6
-            x, y = xy[:, 0], xy[:, 1]
-            near = (x < reach) | (x > self.field_size - reach) | (y < reach) | (y > self.field_size - reach)
-            for xmin, ymin, xmax, ymax in self.rects:
-                near |= (x > xmin - reach) & (x < xmax + reach) & (y > ymin - reach) & (y < ymax + reach)
-            out = np.zeros(len(xy), dtype=bool)
-            if near.any():
-                out[near] = self._body_hits_wall_exact(xy[near], heading[near])
-            return out
-        return self._body_hits_wall_exact(xy, heading)
+        overlaps a wall. Only looks at the poses given; for a path use
+        path_hits_wall."""
+        return self.wall_gap(xy, heading) < -1e-6
 
-    def _body_hits_wall_exact(self, xy: np.ndarray, heading: np.ndarray) -> np.ndarray:
-        c, s = np.cos(heading)[:, None], np.sin(heading)[:, None]
-        px, py = self._perim[:, 0][None, :], self._perim[:, 1][None, :]
-        wx = xy[:, 0:1] + c * px - s * py
-        wy = xy[:, 1:2] + s * px + c * py
-        eps = 1e-6
-        bad = (wx < -eps) | (wx > self.field_size + eps) | (wy < -eps) | (wy > self.field_size + eps)
-        for xmin, ymin, xmax, ymax in self.rects:
-            bad |= (wx > xmin) & (wx < xmax) & (wy > ymin) & (wy < ymax)
-        return bad.any(axis=1)
+    def path_hits_wall(self, xy: np.ndarray, heading: np.ndarray) -> bool:
+        """True if the robot comes within _WALL_GAP of a wall anywhere along a
+        sampled path, including between the samples."""
+        gap = self.wall_gap(xy, heading)
+        # a robot that starts closer than that may stay as close, not closer
+        limit = min(_WALL_GAP, float(gap[0]) - 1e-6)
+        if (gap < limit).any():
+            return True
+        if len(gap) < 2:
+            return False
+        # No point of the body moves further than this between two samples. If
+        # that is less than the gaps at both ends it cannot reach a wall.
+        dxy, dh = np.diff(xy, axis=0), np.diff(heading)
+        travel = np.hypot(dxy[:, 0], dxy[:, 1]) + self.robot.half_diagonal * np.abs(dh)
+        close = np.flatnonzero(gap[:-1] + gap[1:] < travel + 2.0 * max(limit, 0.0))
+        if len(close) == 0:
+            return False
+        n = np.ceil(travel[close] / (2.0 * _WALL_GAP)).astype(int)
+        seg = np.repeat(close, n)
+        f = np.concatenate([np.arange(k) / k for k in n])
+        return bool((self.wall_gap(xy[seg] + f[:, None] * dxy[seg], heading[seg] + f * dh[seg]) < limit).any())
 
     def _dist(self, a, b) -> float:
         key = (round(float(a[0]), 2), round(float(a[1]), 2), round(float(b[0]), 2), round(float(b[1]), 2))
@@ -823,7 +832,7 @@ class Planner:
         if p.confidence_resolution <= 0:
             plan.tier = conf_sum
 
-        if self.body_hits_wall(xy, heading).any():
+        if self.path_hits_wall(xy, heading):
             plan.reason = "hits wall"
             return plan
         for b in order:

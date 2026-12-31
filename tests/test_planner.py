@@ -416,3 +416,36 @@ def test_free_pickup_on_the_frozen_leg_is_counted_once(make_cfg):
     # with one space left it is for the ball the leg is aimed at
     full = pl.plan(s0, balls, 3, 20.0, frozen=frozen)
     assert [b for b, _, _ in full.plan.collected] == [0]
+
+
+POST = [{"x": 72, "y": 72, "length": 40, "thickness": 2, "orientation": "y"}]    # x 71 to 73, y 52 to 92
+
+
+def test_wall_gap_is_exact_at_corners_and_edges(make_cfg):
+    pl = Planner(make_cfg(walls=POST, **{"robot.length": 18, "robot.width": 18}))
+    assert np.isclose(pl.wall_gap([[60, 72]], [0.0])[0], 2.0)          # front face to wall
+    assert np.isclose(pl.wall_gap([[9.5, 30]], [0.0])[0], 0.5)         # back face to field edge
+    # a turned robot whose side the wall's corner only just enters
+    d = 9 / math.sqrt(2) * 2
+    for inside in (0.02, -0.02):
+        pose = [[71 - d / 2 + inside, 92 + d / 2 - inside]]
+        assert pl.body_hits_wall(pose, [math.radians(45)])[0] == (inside > 0)
+
+
+def test_path_check_sees_a_touch_between_two_samples(make_cfg):
+    pl = Planner(make_cfg(walls=POST, **{"robot.length": 18, "robot.width": 18}))
+    # passing the end of the wall while turning: both ends clear, the middle is not
+    xy, h = np.array([[71.0, 101.5], [73.0, 101.5]]), np.radians([-8.0, 8.0])
+    assert not pl.path_hits_wall(xy, h * 0.0)
+    xy, h = np.array([[60.8, 95.0], [66.0, 101.5]]), np.radians([0.0, 0.0])
+    assert not pl.body_hits_wall(xy, h).any()
+    assert pl.body_hits_wall([xy.mean(axis=0)], [0.0])[0]
+    assert pl.path_hits_wall(xy, h)
+
+
+def test_path_may_leave_a_wall_it_starts_next_to(make_cfg):
+    pl = Planner(make_cfg(walls=POST, **{"robot.length": 18, "robot.width": 18}))
+    x0 = 71 - 9 - 0.03          # closer than the gap a path normally keeps
+    h = np.zeros(2)
+    assert not pl.path_hits_wall(np.array([[x0, 72.0], [x0 - 2, 72.0]]), h)
+    assert pl.path_hits_wall(np.array([[x0, 72.0], [x0 + 0.02, 72.0]]), h)
