@@ -449,3 +449,37 @@ def test_path_may_leave_a_wall_it_starts_next_to(make_cfg):
     h = np.zeros(2)
     assert not pl.path_hits_wall(np.array([[x0, 72.0], [x0 - 2, 72.0]]), h)
     assert pl.path_hits_wall(np.array([[x0, 72.0], [x0 + 0.02, 72.0]]), h)
+
+
+def test_slow_trials_are_dropped_early_with_rolling_balls(make_cfg):
+    """A plan that is already too slow is not checked any further, also when a
+    ball is moving, and it is never reported as valid."""
+    pl = Planner(make_cfg(walls=OPEN, target=(120, 72)))
+    ctx = pl.make_context(state(30, 72), [ball(0, 70, 72, 0.0, 10.0)], 0, 10.0)
+    full = pl.evaluate(ctx, (0,))
+    assert full.valid and ctx.tracks[0].moving
+    pl.n_evals = 0
+    cut = pl.evaluate(ctx, (0,), give_up_at=full.total_time - 1.0)
+    assert not cut.valid and cut.reason == "not faster"
+    assert pl.n_evals == 1
+
+
+@pytest.mark.parametrize("n", [4, 8])
+def test_exported_targets_stay_off_the_walls(n):
+    """A robot that interpolates between the exported heading targets keeps
+    clear of the walls, not only one that follows the dense samples."""
+    from pathlib import Path
+    from biobuzz import config, geometry as geo
+    from biobuzz.sim import World
+    cfg = config.load(Path(__file__).resolve().parent.parent / "config" / "default.json")
+    for seed in range(6):
+        cfg.scenario.balls = []
+        cfg.scenario.random = {"seed": seed, "count": n, "moving_fraction": 0.5, "max_ball_speed": 0.3}
+        w = World(cfg)
+        plan = w.planner.plan(w.robot, w.observations(), 0, 9.0).plan
+        for c in plan.export(cfg.planner.target_spacing, cfg.field.size)["curves"]:
+            curve = geo.Bezier(*(np.array(c["control_points"]) + cfg.field.size / 2))
+            targets = np.array(c["heading_targets_deg"])
+            t = np.linspace(targets[0, 0], 1.0, 50)
+            h = np.radians(np.interp(t, targets[:, 0], targets[:, 1]))
+            assert not w.planner.body_hits_wall(curve.point(t), h).any()

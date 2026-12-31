@@ -93,7 +93,8 @@ changes if the new one beats the old by `switch_margin_time`.
 `Plan.export()` (key `e` in the viewer) writes a list of cubic Bezier curves.
 Each has four control points, `velocity_targets` and `heading_targets_deg`, both
 lists of `[t, value]` with `t` the Bezier parameter, spaced about
-`target_spacing` inches apart.
+`target_spacing` inches apart. Keep that at 2 in or less: with wider spacing a robot
+that interpolates between the targets drifts from the checked path and can clip a wall.
 
 The speed target at the start of a path from rest is 0, so a follower that only
 interpolates targets will not move off. It needs a minimum speed or its own
@@ -185,4 +186,5 @@ default. After changing them, press `l` in the viewer or restart it.
   28.5 in by default) is treated as closed. Depending on how the cells line up,
   gaps up to about 34.5 in can be too (31.5 in with 3 in cells).
 - Balls pass through each other.
-- Planning takes up to about 0.15 s per call in Python on a PC, usually much less.
+- Planning takes about 0.04 s per call in Python on a PC, and rarely over 0.1 s with
+  eight balls on the field. It takes longer if the PC is busy.

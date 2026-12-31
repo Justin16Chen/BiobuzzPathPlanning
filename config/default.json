@@ -67,7 +67,7 @@
     "refine_angle_step_deg": 20.0,
     "refine_handle_step": 0.3,
     "refine_heading_step_deg": 20.0,
-    "target_spacing": 6.0,
+    "target_spacing": 2.0,
     "coarse_time_slack": 1.2,
     "deadline_margin": 0.2
   },

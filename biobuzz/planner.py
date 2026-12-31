@@ -240,6 +240,7 @@ class _Ctx:
 _FEASIBLE_OFFSETS = [0.0]
 _MISS = object()
 _WALL_GAP = 0.1       # in, how close the planned path may bring the robot to a wall
+_LATE_RESCUE = 1.5    # s, an order this much too late is still tried in the other mode
 _REFINE_GAIN = 0.3    # s, roughly what refinement saves on a plan
 _STEPS: dict = {}
 
@@ -304,7 +305,8 @@ class Planner:
         ac, as_ = np.abs(c), np.abs(s)
         ex, ey = ac * hl + as_ * hw, as_ * hl + ac * hw      # half extents along the field axes
         size = self.field_size
-        gap = np.minimum(np.minimum(x, size - x) - ex, np.minimum(y, size - y) - ey)
+        half = 0.5 * size
+        gap = half - np.maximum(np.abs(x - half) + ex, np.abs(y - half) + ey)
         for xmin, ymin, xmax, ymax in self.rects:
             # two rectangles are apart if they are apart along the direction
             # of any of their sides
@@ -987,6 +989,12 @@ class Planner:
         """The most confidence any plan can reach: a full robot of certain balls."""
         return (self.robot.capacity - ctx.start_held) + ctx.start_conf
 
+    def _no_more_balls(self, ctx: _Ctx, plan: Plan) -> bool:
+        """True if no plan can collect more balls than this one, because the
+        robot ends up full or none are left. Rolling balls are worth a little
+        under 1, so the confidence alone does not show this."""
+        return len(plan.collected) >= min(self.robot.capacity - ctx.start_held, len(ctx.tracks))
+
     def choose_turns(self, ctx: _Ctx, plan: Plan) -> Plan:
         """Try the other turning style on each leg in turn and keep it where
         the whole plan gets faster."""
@@ -994,12 +1002,11 @@ class Planner:
             return plan
         best = plan
         base_knocked = {b for b, _, _ in plan.knocked}
-        most = self._most_conf(ctx)
         for goal in plan.order + (None,):
             tune = {kk: vv.copy() for kk, vv in best.tune.items()}
             tn = tune.setdefault(goal, Tune())
             tn.face_path = not tn.face_path
-            limit = best.total_time if best.conf >= most - 1e-9 else math.inf
+            limit = best.total_time if self._no_more_balls(ctx, best) else math.inf
             trial = self._solve(ctx, plan.order, tune, best.mode, best.extra_vias, best.contact_time, limit)
             if trial.valid and trial.key < best.key and not {b for b, _, _ in trial.knocked} - base_knocked:
                 best = trial
@@ -1019,7 +1026,6 @@ class Planner:
         max_head = 0.9 * self.plan_intake_angle
         best = plan
         base_knocked = {b for b, _, _ in plan.knocked}
-        most = self._most_conf(ctx)
         trace = [(None, {b: (best.tune.get(b) or Tune()).copy() for b in plan.order}, best.total_time)]
         for _ in range(rounds):
             for b in plan.order:
@@ -1039,8 +1045,8 @@ class Planner:
                             if abs(new - tn.heading) < 1e-9:
                                 continue
                             tn.heading = new
-                        # with nothing left to gain in confidence, only a faster plan can win
-                        limit = best.total_time if best.conf >= most - 1e-9 else math.inf
+                        # with no more balls to gain, only look at faster plans
+                        limit = best.total_time if self._no_more_balls(ctx, best) else math.inf
                         trial = self._solve(ctx, plan.order, tune, best.mode, best.extra_vias,
                                             best.contact_time, limit)
                         if not trial.valid or trial.key >= best.key:
@@ -1176,7 +1182,6 @@ class Planner:
 
         evaluated: dict[tuple, Plan] = {}
         frozen = ctx.frozen           # now also lists the balls it collects on the way
-        most = self._most_conf(ctx)   # best possible confidence
 
         def run(order, guess=None, give_up_at=math.inf):
             order = tuple(order)
@@ -1188,7 +1193,12 @@ class Planner:
                                            prev.mode, guess=guess))
             if not cands or not cands[0].valid:
                 cands.append(self.evaluate(ctx, order, guess=guess, give_up_at=give_up_at))
-            if order and not any(c.valid or c.reason in ("not faster", "over max time") for c in cands):
+            # The other way through the balls can also rescue an order that is
+            # only a little late, as long as no plan this long has made it yet.
+            latest = time_left - self.p.deadline_margin
+            hopeless = any(c.valid or c.reason == "not faster" or (c.reason == "over max time" and (
+                give_up_at < latest or c.total_time > latest + _LATE_RESCUE)) for c in cands)
+            if order and not hopeless:
                 cands.append(self.evaluate(ctx, order, mode="straight", guess=guess, give_up_at=give_up_at))
             best = min(cands, key=lambda c: c.key)
             evaluated[order] = best
@@ -1206,20 +1216,26 @@ class Planner:
             if n == 0:
                 continue
             found = False
-            # Total times of the valid plans whose confidence cannot be beaten.
-            # Once refine_top of them exist, an order that is slower than all
+            # (rough confidence tier, total time) of the valid plans that
+            # collect as many balls as possible. Once refine_top of them exist,
+            # an order that promises no more confidence and is slower than all
             # of those can be dropped: it would not be chosen or refined.
             full = []
             n_keep = max(1, self.p.refine_top)
+            latest = time_left - self.p.deadline_margin
+            greedy = self.p.strategy == "greedy"
             for c in by_len[n][: self.p.eval_top]:
-                limit = sorted(full)[n_keep - 1] if len(full) >= n_keep else math.inf
-                if c["time"] >= limit and self.p.strategy != "greedy":
-                    break    # sorted by rough time, so the rest are slower still
-                pl = run(c["order"], c["guess"], min(limit, time_left - self.p.deadline_margin + 1e-9))
+                rank = tier(c["conf"])
+                times = sorted(tt for rk, tt in full if rk >= rank)
+                limit = times[n_keep - 1] if len(times) >= n_keep else math.inf
+                # the rough time leaves things out: the full one is always higher
+                if c["time"] >= min(limit, latest) and not greedy:
+                    continue
+                pl = run(c["order"], c["guess"], min(limit, latest + 1e-9))
                 found = found or pl.valid
-                if pl.valid and pl.conf >= most - 1e-9:
-                    full.append(pl.total_time)
-                if pl.valid and self.p.strategy == "greedy":
+                if pl.valid and self._no_more_balls(ctx, pl):
+                    full.append((rank, pl.total_time))
+                if pl.valid and greedy:
                     break
             if found:
                 break

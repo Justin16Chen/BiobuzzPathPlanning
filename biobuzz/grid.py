@@ -69,11 +69,10 @@ class Grid:
     def points_blocked(self, pts: np.ndarray) -> np.ndarray:
         """Vectorised blocked test for an (n, 2) array of points."""
         pts = np.asarray(pts, dtype=float)
-        outside = ((pts[:, 0] < 0) | (pts[:, 0] > self.size)
-                   | (pts[:, 1] < 0) | (pts[:, 1] > self.size))
-        c = np.clip((pts[:, 0] / self.cell).astype(int), 0, self.n - 1)
-        r = np.clip((pts[:, 1] / self.cell).astype(int), 0, self.n - 1)
-        return outside | self.blocked[r, c]
+        half, top = 0.5 * self.size, self.n - 1
+        outside = np.abs(pts - half).max(axis=1) > half
+        cells = np.minimum(np.maximum((pts / self.cell).astype(int), 0), top)
+        return outside | self.blocked[cells[:, 1], cells[:, 0]]
 
     def nearest_free(self, r: int, c: int) -> tuple[int, int]:
         if not self.blocked[r, c]:
