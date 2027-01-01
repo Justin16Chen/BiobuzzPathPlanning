@@ -140,7 +140,7 @@ acceleration ramp.
 | name | meaning |
 |---|---|
 | `strategy` | `enumerate`, or `greedy` (baseline: best single ball, one at a time) |
-| `valid_collect_region` | `{x1, y1, x2, y2}`, two opposite corners measured from the field centre. The robot only aims for balls whose centre is inside this box at the predicted pickup, so a rolling ball counts if it will be inside by then. The path itself may leave the box. Balls outside are steered round like any other, or may be scooped up in passing: they then take up space in the robot but add nothing to a plan's score. `null` or leaving it out means the whole field |
+| `valid_collect_region` | `{x1, y1, x2, y2}`, two opposite corners measured from the field centre. The robot only aims for balls whose centre is inside this box at the predicted pickup, so a rolling ball counts if it will be inside by then. The path itself may leave the box. Balls outside are steered round like any other, or may be scooped up in passing: they then take up space in the robot but add nothing to a plan's score. If a route that fills the robot passes an outside ball it could scoop up with one more space, the inside ball that costs the most time is left out and the outside one is taken instead. `null` or leaving it out means the whole field |
 | `grid_size` | A* cell size |
 | `wall_margin` | extra clearance on top of the robot's half-diagonal |
 | `model_decel` | ball deceleration the planner believes |

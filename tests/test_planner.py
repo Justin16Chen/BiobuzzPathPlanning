@@ -91,6 +91,37 @@ def test_ball_outside_the_region_fills_the_robot_but_scores_nothing(make_cfg):
     assert [b for b, _, _ in plan.collected] == [0] and plan.n_wanted == 0
 
 
+def swap_case(make_cfg, outside):
+    """Four balls in the left half, ball 3 well off the route. The target is in
+    the right half, and ball 4 (if `outside`) lies on the way to it."""
+    pl = Planner(make_cfg(walls=OPEN, target=(125, 72), **{"planner.valid_collect_region": LEFT_HALF}))
+    balls = [ball(0, 35, 72), ball(1, 48, 72), ball(2, 62, 72), ball(3, 15, 110)]
+    return pl, balls + [ball(4, 95, 72)] * outside
+
+
+def test_slowest_ball_makes_room_for_one_outside_on_the_way(make_cfg):
+    pl, balls = swap_case(make_cfg, outside=False)
+    plain = pl.plan(state(15, 72), balls, 0, 30.0).plan
+    assert plain.valid and {b for b, _, _ in plain.collected} == {0, 1, 2, 3} and not plain.swap
+    pl, balls = swap_case(make_cfg, outside=True)
+    plan = pl.plan(state(15, 72), balls, 0, 30.0).plan
+    assert plan.valid and {b for b, _, _ in plan.collected} == {0, 1, 2, 4} and plan.swap == {4}
+    assert 4 not in plan.order                      # still never aimed at
+    assert plan.total_time < plain.total_time
+    # a replan from the same spot keeps the swap
+    again = pl.plan(state(15, 72), balls, 0, 30.0, prev=plan).plan
+    assert {b for b, _, _ in again.collected} == {0, 1, 2, 4}
+
+
+def test_no_swap_if_there_is_space_or_the_outside_ball_is_off_the_route(make_cfg):
+    pl, balls = swap_case(make_cfg, outside=True)
+    fewer = pl.plan(state(15, 72), balls[1:], 0, 30.0).plan         # three inside, so all fit
+    assert {1, 2, 3} <= {b for b, _, _ in fewer.collected} and not fewer.swap
+    balls[4] = ball(4, 95, 15)
+    plan = pl.plan(state(15, 72), balls, 0, 30.0).plan
+    assert {b for b, _, _ in plan.collected} == {0, 1, 2, 3} and not plan.swap
+
+
 def test_region_over_the_whole_field_changes_nothing(make_cfg):
     balls = [ball(0, 40, 100, 5, 0), ball(1, 110, 70), ball(2, 100, 40, 0, 12)]
     full = {"x1": -72, "y1": -72, "x2": 72, "y2": 72}

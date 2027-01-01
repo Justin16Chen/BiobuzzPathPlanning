@@ -293,3 +293,14 @@ def test_layouts_that_used_to_touch_a_wall(raw, seed, only_pickups):
     while w.step():
         gap = min(gap, float(w.planner.wall_gap(w.robot.pos, w.robot.heading)[0]))
     assert w.reached_target and gap > 0 and w.wall_hit_steps == 0
+
+
+def test_robot_filled_on_the_way_gives_up_the_ball_it_was_driving_at(make_cfg):
+    w = World(make_cfg(walls=[], balls=[{"x": 60, "y": 72}], start=(20, 72, 0), target=(120, 72)))
+    while w.robot.pos[0] < 42:
+        w.step()
+    assert w._frozen_leg() is not None
+    w.held = w.cfg.robot.capacity
+    w.need_replan = True
+    w.step()
+    assert not w.committed and w.plan.order == () and not w.plan.collected
