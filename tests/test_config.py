@@ -73,3 +73,13 @@ def test_positions_outside_the_field_give_a_warning(raw):
     raw["scenario"]["target"] = {"x": 0, "y": 124}
     with pytest.warns(UserWarning, match="target"):
         config.from_dict(raw)
+
+
+def test_valid_collect_region(raw):
+    assert config.from_dict(raw).planner.valid_collect_region is None
+    # any two opposite corners, from the field centre
+    raw["planner"]["valid_collect_region"] = {"x1": 10, "y1": -72, "x2": -72, "y2": 0}
+    assert config.from_dict(raw).planner.valid_collect_region == (0, 0, 82, 72)
+    del raw["planner"]["valid_collect_region"]["y2"]
+    with pytest.raises(ValueError, match="valid_collect_region"):
+        config.from_dict(raw)

@@ -52,6 +52,7 @@ INK = "#191919"
 INK2 = "#666666"
 GRID = "#e4e4e4"
 WALL = "#444444"
+REGION = "#90ee90"      # valid collect region, drawn see-through
 BLUE, ORANGE, AQUA, YELLOW, MAGENTA = "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"
 LEG_RAMP = ["#84b9f3", "#519ced", "#257de0", "#1b64be", "#0f4a96", "#0e3d7e"]   # one hue, light to dark
 REJECTED = "#cfcfcf"
@@ -116,12 +117,22 @@ def draw_field_static(ax, world: World, show_map: bool = False) -> None:
     for xmin, ymin, xmax, ymax in world.rects:
         ax.add_patch(Rectangle((xmin, ymin), xmax - xmin, ymax - ymin, color=WALL, zorder=3))
 
+    region = cfg.planner.valid_collect_region
+    if region is not None and max(region[:2]) <= 0 and min(region[2:]) >= size:
+        region = None       # the whole field: nothing to show
+    if region is not None:
+        xmin, ymin, xmax, ymax = region
+        ax.add_patch(Rectangle((xmin, ymin), xmax - xmin, ymax - ymin, facecolor=REGION, alpha=0.3,
+                               lw=0, zorder=3.5))     # over the grid and walls, under everything else
+
     target = world.planner.target
     ax.plot(*target, marker="*", ms=16, color=INK, zorder=4, linestyle="none")
     ax.annotate("target", target, xytext=(8, 8), textcoords="offset points", fontsize=8, color=INK)
 
     note = ("orange = ball (arrow = velocity, hatched = was knocked, dark ring = in the plan)\n"
             "blue = robot and planned path, thick edge = collector")
+    if region is not None:
+        note += "    green box = valid collect region"
     if show_map:
         note += "    travel-time map: darker = longer to reach from the robot"
     ax.set_xlabel(note, fontsize=7, color=INK2)
@@ -133,7 +144,7 @@ def draw_field_moving(ax, world: World, overlay=None) -> list:
     cfg = world.cfg
     out = []
     trail = np.array(world.trail)
-    out += ax.plot(trail[:, 0], trail[:, 1], color=INK2, lw=1, zorder=2)
+    out += ax.plot(trail[:, 0], trail[:, 1], color=INK2, lw=1, zorder=3.8)
 
     plan = world.plan
     planned = {}

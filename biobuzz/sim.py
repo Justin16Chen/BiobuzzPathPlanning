@@ -269,6 +269,8 @@ class World:
         plan = self.plan
         if plan is None or not plan.order or plan.samples is None:
             return None
+        if self.held >= self.cfg.robot.capacity:
+            return None         # filled up by another ball on the way: no space for this one
         ball_id = plan.order[0]
         ball = next((b for b in self.balls if b.id == ball_id and b.state == "free"), None)
         if ball is None:

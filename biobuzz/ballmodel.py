@@ -71,8 +71,10 @@ class BallTrack:
     """Predicted positions of one ball over time (from 'now')."""
 
     def __init__(self, ball_id: int, pos, vel, decel: float, field_size: float, rects: np.ndarray,
-                 radius: float, restitution: float, horizon: float, stationary_speed: float = 0.5):
+                 radius: float, restitution: float, horizon: float, stationary_speed: float = 0.5,
+                 region: tuple | None = None):
         self.id = ball_id
+        self.region = region      # (xmin, ymin, xmax, ymax) where it may be picked up; None: anywhere
         self._xy = None
         self.pos0 = np.asarray(pos, dtype=float).copy()
         self.vel0 = np.asarray(vel, dtype=float).copy()
@@ -101,6 +103,21 @@ class BallTrack:
         self.xy = np.array(xy)
         self.vel = np.array(vl)
         self.rolled = np.array(rolled)
+
+    def in_region(self, t: float) -> bool:
+        """Is the ball's centre inside the valid collect region at time t?"""
+        if self.region is None:
+            return True
+        x, y = self.at_xy(t)
+        xmin, ymin, xmax, ymax = self.region
+        return xmin <= x <= xmax and ymin <= y <= ymax
+
+    def ever_in_region(self) -> bool:
+        """Is it predicted to be inside the valid collect region at any time?"""
+        if self.region is None:
+            return True
+        lo, hi = self.region[:2], self.region[2:]
+        return bool(((self.xy >= lo) & (self.xy <= hi)).all(axis=1).any())
 
     def at(self, t) -> np.ndarray:
         """Position at time t (scalar -> (2,), array -> (n, 2)). Holds the last
@@ -140,9 +157,11 @@ class BallTrack:
         return float(np.interp(t, self.t, self.rolled))
 
     def confidence(self, t: float, length_scale: float) -> float:
-        """Value of collecting this ball at time t, in (0, 1]. A ball that does
-        not move is worth 1; one predicted to roll `length_scale` inches before
-        pickup is worth 1/e."""
+        """Value of collecting this ball at time t. A ball that does not move is
+        worth 1; one predicted to roll `length_scale` inches before pickup is
+        worth 1/e. Only a ball outside the valid collect region is worth 0."""
+        if not self.in_region(t):
+            return 0.0
         if length_scale <= 0:
             return 1.0
         return math.exp(-self.rolled_at(t) / length_scale)

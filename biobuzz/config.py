@@ -104,6 +104,7 @@ class Scenario:
 @dataclass
 class PlannerParams:
     strategy: str = "enumerate"
+    valid_collect_region: tuple | None = None   # (xmin, ymin, xmax, ymax) where balls may be picked up; None: anywhere
     grid_size: float = 3.0
     wall_margin: float = 1.5
     model_decel: float = 12.0
@@ -191,6 +192,19 @@ def _table(d: dict, value_key: str) -> tuple[np.ndarray, np.ndarray]:
     return dot, val
 
 
+def _region(d: dict | None, half: float) -> tuple[float, float, float, float] | None:
+    """{x1, y1, x2, y2}, any two opposite corners measured from the field
+    centre, as (xmin, ymin, xmax, ymax) measured from the field corner."""
+    if d is None:
+        return None
+    d = _strip(d)
+    if set(d) != {"x1", "y1", "x2", "y2"}:
+        raise ValueError(f"planner.valid_collect_region needs exactly x1, y1, x2 and y2, got {sorted(d)}")
+    xs = sorted(float(d[k]) + half for k in ("x1", "x2"))
+    ys = sorted(float(d[k]) + half for k in ("y1", "y2"))
+    return xs[0], ys[0], xs[1], ys[1]
+
+
 def from_dict(raw: dict, path: str | None = None) -> Config:
     raw = _strip(raw)
     f = _strip(raw.get("field", {}))
@@ -245,6 +259,8 @@ def from_dict(raw: dict, path: str | None = None) -> Config:
     for k, v in p.items():
         if k in deg_keys:
             pk[deg_keys[k]] = math.radians(v)
+        elif k == "valid_collect_region":
+            pk[k] = _region(v, half)
         else:
             pk[k] = v
     planner = PlannerParams(**pk)
