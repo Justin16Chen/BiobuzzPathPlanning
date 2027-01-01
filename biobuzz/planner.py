@@ -2,7 +2,9 @@
 
 Pipeline for one call to Planner.plan():
 
- 1. Predict every ball's motion (BallTrack).
+ 1. Predict every ball's motion (BallTrack). Balls are only aimed at where they
+    are inside valid_collect_region. The others are still tracked, because the
+    robot can bump into them or scoop them up, but are worth nothing.
  2. Coarse search: enumerate every order of up to (capacity - held) balls with
     a cheap time estimate (route length at forward speed plus turn penalties),
     aiming at each moving ball's predicted intercept point.
@@ -129,6 +131,11 @@ class Plan:
     extra_vias: dict = field(default_factory=dict)
     trace: list = field(default_factory=list)       # refinement steps, for the viewer
     frozen_curves: int = 0
+
+    @property
+    def n_wanted(self) -> int:
+        """Balls collected inside the valid collect region (others are worth 0)."""
+        return sum(1 for _, _, c in self.collected if c > 0)
 
     @property
     def key(self):
@@ -369,7 +376,7 @@ class Planner:
         max_len = max(0, self.robot.capacity - ctx.start_held)
         if self.p.strategy == "greedy":
             max_len = min(max_len, 1)
-        ids = list(ctx.tracks.keys())
+        ids = [b for b, tr in ctx.tracks.items() if tr.ever_in_region()]
         tracks = ctx.tracks
         dist, hypot, isfinite = self._dist, math.hypot, math.isfinite
         conf_len = self.p.confidence_length
@@ -443,6 +450,8 @@ class Planner:
                     t_arr = t + leg
                     # cannot possibly still reach the target in time
                     if t_arr + hypot(tx - bx, ty - by) / v > budget:
+                        continue
+                    if tr.moving and not tr.in_region(t_arr):
                         continue
                     node = (b, bx, by, t_arr, wx, wy, conf + (tr.confidence(t_arr, conf_len) if tr.moving else 1.0),
                             order + (b,), legs + [leg], {**guess, b: t_arr})
@@ -842,6 +851,9 @@ class Planner:
             if b not in got:
                 plan.reason = f"knocks ball {b}" if b in lost else f"misses ball {b}"
                 return plan
+            if not ctx.tracks[b].in_region(plan.contact_time[b]):
+                plan.reason = f"ball {b} outside region"
+                return plan
         if too_late:
             plan.reason = "over max time"
             return plan
@@ -993,7 +1005,8 @@ class Planner:
         """True if no plan can collect more balls than this one, because the
         robot ends up full or none are left. Rolling balls are worth a little
         under 1, so the confidence alone does not show this."""
-        return len(plan.collected) >= min(self.robot.capacity - ctx.start_held, len(ctx.tracks))
+        left = sum(1 for tr in ctx.tracks.values() if tr.ever_in_region())
+        return plan.n_wanted >= min(self.robot.capacity - ctx.start_held, left)
 
     def choose_turns(self, ctx: _Ctx, plan: Plan) -> Plan:
         """Try the other turning style on each leg in turn and keep it where
@@ -1069,7 +1082,8 @@ class Planner:
             if frozen is not None and b.id == frozen.ball_id:
                 continue
             tracks[b.id] = BallTrack(b.id, b.pos, b.vel, self.p.model_decel, self.field_size, self.rects,
-                                     self.radius, self.cfg.ball.wall_restitution, horizon)
+                                     self.radius, self.cfg.ball.wall_restitution, horizon,
+                                     region=self.p.valid_collect_region)
         if frozen is not None:
             end = frozen.samples
             start = RobotState(end.xy[-1].copy(), float(end.heading[-1]), end.tangent[-1] * float(end.v[-1]))
@@ -1121,7 +1135,7 @@ class Planner:
         one came from."""
         in_time = ctx.time_left - self.p.deadline_margin + 1e-9
         good = sorted((pl for pl in evaluated.values() if pl.valid and pl.order), key=lambda pl: pl.key)
-        most_got = max((len(pl.collected) for pl in evaluated.values() if pl.valid), default=0)
+        most_got = max((pl.n_wanted for pl in evaluated.values() if pl.valid), default=0)
         late = [pl for pl in evaluated.values() if pl.reason == "over max time" and len(pl.order) > most_got]
         came_from = {}
         for base in good[:self.p.drop_top] + late[:self.p.drop_top]:

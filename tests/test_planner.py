@@ -51,6 +51,54 @@ def test_collects_up_to_capacity_only(make_cfg):
     assert res.plan.order == () and not res.plan.collected
 
 
+LEFT_HALF = {"x1": -72, "y1": -72, "x2": 0, "y2": 72}      # x up to 72 from the corner
+
+
+def test_only_aims_for_balls_in_the_region(make_cfg):
+    balls = [ball(0, 40, 100), ball(1, 110, 70), ball(2, 100, 40)]
+    cfg = {"walls": OPEN, "target": (72, 125)}
+    everywhere = Planner(make_cfg(**cfg)).plan(state(72, 20, 90), balls, 0, 20.0).plan
+    assert set(everywhere.order) == {0, 1, 2}
+    res = Planner(make_cfg(**cfg, **{"planner.valid_collect_region": LEFT_HALF})).plan(
+        state(72, 20, 90), balls, 0, 20.0)
+    assert res.plan.valid and res.plan.order == (0,) and res.plan.conf == pytest.approx(1.0)
+    assert all(set(row["order"]) <= {0} for row in res.rows)
+
+
+def test_start_and_target_may_be_outside_the_region(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(120, 120), **{"planner.valid_collect_region": LEFT_HALF}))
+    plan = pl.plan(state(120, 20, 90), [ball(0, 40, 70)], 0, 20.0).plan
+    assert plan.valid and plan.order == (0,)
+    assert np.allclose(plan.samples.xy[-1], [120, 120])
+    nothing = pl.plan(state(120, 20, 90), [ball(0, 80, 70)], 0, 20.0).plan
+    assert nothing.valid and nothing.order == ()
+
+
+def test_region_is_checked_where_a_rolling_ball_is_picked_up(make_cfg):
+    pl = Planner(make_cfg(walls=OPEN, target=(30, 120), **{"planner.valid_collect_region": LEFT_HALF}))
+    rolls_in = pl.plan(state(30, 30, 90), [ball(0, 76, 80, -25.0)], 0, 20.0).plan
+    assert rolls_in.valid and rolls_in.order == (0,)
+    rolls_out = pl.plan(state(30, 30, 90), [ball(0, 68, 80, 25.0)], 0, 20.0).plan
+    assert rolls_out.valid and rolls_out.order == ()
+
+
+def test_ball_outside_the_region_fills_the_robot_but_scores_nothing(make_cfg):
+    # straight on the way to the target, so it is scooped up anyway
+    pl = Planner(make_cfg(walls=OPEN, target=(72, 120), **{"planner.valid_collect_region": {
+        "x1": -72, "y1": -72, "x2": -40, "y2": 72}}))
+    plan = pl.plan(state(72, 20, 90), [ball(0, 72, 70)], 0, 20.0).plan
+    assert plan.valid and plan.order == () and plan.conf == 0
+    assert [b for b, _, _ in plan.collected] == [0] and plan.n_wanted == 0
+
+
+def test_region_over_the_whole_field_changes_nothing(make_cfg):
+    balls = [ball(0, 40, 100, 5, 0), ball(1, 110, 70), ball(2, 100, 40, 0, 12)]
+    full = {"x1": -72, "y1": -72, "x2": 72, "y2": 72}
+    a, b = (Planner(make_cfg(**{"planner.valid_collect_region": r})).plan(state(72, 20, 90), balls, 0, 12.0).plan
+            for r in (None, full))
+    assert a.order == b.order and np.array_equal(a.samples.xy, b.samples.xy)
+
+
 def test_deadline_drops_far_ball(make_cfg):
     pl = Planner(make_cfg(walls=OPEN, target=(120, 72)))
     far = [ball(0, 30, 125)]

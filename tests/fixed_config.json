@@ -40,6 +40,7 @@
 
   "planner": {
     "strategy": "enumerate",
+    "valid_collect_region": null,
     "grid_size": 6.0,
     "wall_margin": 1.5,
     "model_decel": 12.0,
