@@ -42,27 +42,33 @@ class SimResult:
     events: list = field(default_factory=list)
 
 
+def random_spot(cfg: Config, rng: np.random.Generator, robots, others) -> np.ndarray | None:
+    """One random try at a ball position. None if it lands too close to a wall,
+    a robot position or another ball (both lists of positions)."""
+    r = cfg.ball.radius
+    p = rng.uniform(r + 1.0, cfg.field.size - r - 1.0, 2)
+    if any(np.hypot(*(p - q)) < cfg.robot.half_diagonal + r + 2.0 for q in robots):
+        return None
+    if any(xmin - r - 1 < p[0] < xmax + r + 1 and ymin - r - 1 < p[1] < ymax + r + 1
+           for xmin, ymin, xmax, ymax in cfg.field.rects()):
+        return None
+    if any(np.hypot(*(p - q)) < 2 * r + 1 for q in others):
+        return None
+    return p
+
+
 def random_balls(cfg: Config, rng: np.random.Generator) -> list[SimBall]:
     spec = cfg.scenario.random
     count = int(spec.get("count", 6))
     moving_fraction = float(spec.get("moving_fraction", 0.0))
     max_speed = float(spec.get("max_ball_speed", 0.5)) * INCHES_PER_METRE   # given in m/s
-    r = cfg.ball.radius
-    size = cfg.field.size
-    rects = cfg.field.rects()
     start = np.array([cfg.scenario.start_x, cfg.scenario.start_y])
-    keep_clear = cfg.robot.half_diagonal + r + 2.0
     balls: list[SimBall] = []
     tries = 0
     while len(balls) < count and tries < 10000:
         tries += 1
-        p = rng.uniform(r + 1.0, size - r - 1.0, 2)
-        if np.hypot(*(p - start)) < keep_clear:
-            continue
-        if any(xmin - r - 1 < p[0] < xmax + r + 1 and ymin - r - 1 < p[1] < ymax + r + 1
-               for xmin, ymin, xmax, ymax in rects):
-            continue
-        if any(np.hypot(*(p - b.pos)) < 2 * r + 1 for b in balls):
+        p = random_spot(cfg, rng, [start], [b.pos for b in balls])
+        if p is None:
             continue
         if rng.random() < moving_fraction:
             ang = rng.uniform(0, 2 * math.pi)
@@ -221,6 +227,26 @@ class World:
         ball.vel = np.array(vel, dtype=float)
         if replan:
             self.balls_edited()
+        return True
+
+    def randomize_balls(self, rng: np.random.Generator, taken=()) -> bool:
+        """Put every free ball somewhere random, clear of the robot, of where it
+        started and of the positions in `taken`. Speeds and collected balls are
+        left alone. False if there is nothing to move or no room was found."""
+        free = self.free_balls()
+        robots = [self.robot.pos, np.array([self.cfg.scenario.start_x, self.cfg.scenario.start_y])]
+        spots: list[np.ndarray] = []
+        tries = 0
+        while len(spots) < len(free) and tries < 10000:
+            tries += 1
+            p = random_spot(self.cfg, rng, robots, spots + list(taken))
+            if p is not None:
+                spots.append(p)
+        if not free or len(spots) < len(free):
+            return False
+        for b, p in zip(free, spots):
+            b.pos = p
+        self.balls_edited()
         return True
 
     def balls_edited(self) -> None:

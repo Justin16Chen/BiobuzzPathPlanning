@@ -483,3 +483,13 @@ def test_exported_targets_stay_off_the_walls(n):
             t = np.linspace(targets[0, 0], 1.0, 50)
             h = np.radians(np.interp(t, targets[:, 0], targets[:, 1]))
             assert not w.planner.body_hits_wall(curve.point(t), h).any()
+
+
+def test_confidence_can_be_turned_off(make_cfg):
+    # a still ball slightly further away than a rolling one, and room for only one
+    balls = [ball(0, 40, 60), ball(1, 102, 60, 0.0, 12.0)]
+    for on, first in ((True, 0), (False, 1)):
+        pl = Planner(make_cfg(walls=OPEN, target=(72, 120), **{"planner.use_confidence": on}))
+        plan = pl.plan(state(80, 30, 90), balls, 3, 15.0).plan
+        assert plan.valid and plan.order == (first,)
+        assert plan.conf == pytest.approx(1.0)

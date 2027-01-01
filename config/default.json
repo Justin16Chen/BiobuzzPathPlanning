@@ -43,6 +43,7 @@
     "grid_size": 6.0,
     "wall_margin": 1.5,
     "model_decel": 12.0,
+    "use_confidence": false,
     "confidence_length": 40.0,
     "confidence_resolution": 0.05,
     "overdrive": 3.0,
@@ -80,7 +81,7 @@
   },
 
   "viewer": {
-    "show_bar_graph": false,
+    "show_bar_graph": true,
     "show_speed_chart": false
   }
 }

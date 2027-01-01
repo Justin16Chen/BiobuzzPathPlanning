@@ -43,15 +43,24 @@ KEYS: TIME
     Left arrow                   Pause and step backwards one sim step.
     Shift + Right arrow          Step forwards 10 sim steps (0.2 s).
     Shift + Left arrow           Step backwards 10 sim steps.
-    R                            Restart from the beginning. Undoes your ball
-                                 edits.
+    R                            Go back to the start of the run: the robot at
+                                 its start position, and every ball back on the
+                                 field. Your ball edits (mouse or B) are kept,
+                                 also those made during or after the run.
+    Shift + R                    Restart from the very beginning with the layout
+                                 from the JSON. Undoes your ball edits.
+    B                            Move every ball still on the field to a random
+                                 position and replan. The robot stays where it
+                                 is, and the balls keep their speeds. Press
+                                 Shift + R to go back to the layout from the
+                                 JSON.
 
 
 KEYS: PLANNING
 --------------
     L                            Reload the JSON and replan from this moment.
-                                 (Changes to the balls or the start position
-                                 only show after R.)
+                                 (A changed start position only shows after R,
+                                 changed balls only after Shift + R.)
     T                            Turn path refinement on / off and replan.
     E                            Save the current plan to plan_export.json in the
                                  folder you started the viewer from.

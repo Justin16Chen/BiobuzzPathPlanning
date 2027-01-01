@@ -23,14 +23,14 @@ python3 -m biobuzz.batch config/default.json --runs 50 --compare-greedy
 python3 -m pytest -q                                          # tests
 ```
 
-Viewer keys: `space` pause, `right` / `left` step forwards / backwards (`shift` for 10 steps), `r` restart, `l` reload the JSON
+Viewer keys: `space` pause, `right` / `left` step forwards / backwards (`shift` for 10 steps), `r` back to the start of the run (keeps ball edits), `shift+r` restart from the JSON, `b` randomize ball positions, `l` reload the JSON
 and replan the current moment, `t` refinement on/off, `g` refinement grid, `m` travel-time map,
 `e` write the current plan to `plan_export.json`. With
 `show_bar_graph` on, click a row in the candidate chart to draw that candidate on the field.
 
 Mouse on the field: drag a ball to move it, hold `v` and drag a ball to set its
 velocity arrow, left click empty space to add a
-ball, right click a ball to remove it. The robot replans at once. `r` restores
+ball, right click a ball to remove it. The robot replans at once. `r` puts the robot back at its start and keeps the edits, `shift+r` restores
 the layout from the JSON. `inputs.txt` lists every input in full.
 
 Without a window:
@@ -143,6 +143,7 @@ acceleration ramp.
 | `grid_size` | A* cell size |
 | `wall_margin` | extra clearance on top of the robot's half-diagonal |
 | `model_decel` | ball deceleration the planner believes |
+| `use_confidence` | `true`: a rolling ball is worth less the further it rolls before pickup. `false`: every ball is worth the same, so only ball count and time decide. Rolling balls are still aimed at where they will be |
 | `confidence_length` | a ball predicted to roll this far before pickup is worth 1/e of a stationary one |
 | `confidence_resolution` | confidence sums closer than this count as equal, so time decides |
 | `overdrive` | how far the front face drives past the ball centre |

@@ -107,6 +107,7 @@ class PlannerParams:
     grid_size: float = 3.0
     wall_margin: float = 1.5
     model_decel: float = 12.0
+    use_confidence: bool = True          # False: a rolling ball is worth as much as a still one
     confidence_length: float = 40.0
     confidence_resolution: float = 0.05
     overdrive: float = 3.0
@@ -135,6 +136,11 @@ class PlannerParams:
     target_spacing: float = 6.0
     coarse_time_slack: float = 1.2
     deadline_margin: float = 0.2
+
+    @property
+    def confidence_scale(self) -> float:
+        """Length scale for BallTrack.confidence; 0 makes every ball worth 1."""
+        return self.confidence_length if self.use_confidence else 0.0
 
 
 @dataclass

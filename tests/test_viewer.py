@@ -128,3 +128,72 @@ def test_viewer_options_show_and_hide_the_charts(app):
     assert app.axes[1] is None and app.axes[2] is not None
     set_viewer(app, show_bar_graph=True, show_speed_chart=True)
     assert len(app.fig.axes) == 3
+
+
+def test_b_moves_the_free_balls_to_random_legal_spots(app):
+    w = app.world
+    w.balls[0].state = "collected"
+    w.add_ball((20, 120))
+    w.set_ball_velocity(1, (0, 10))
+    before = [b.pos.copy() for b in w.balls]
+    plans = len(w.plan_ms)
+    app.on_key(key("b"))
+    assert np.allclose(w.balls[0].pos, before[0])
+    assert all(not np.allclose(b.pos, p) for b, p in zip(w.balls[1:], before[1:]))
+    assert all(np.allclose(w.legal_ball_pos(b.pos), b.pos) for b in w.balls[1:])
+    assert np.allclose(w.balls[1].vel, (0, 10))
+    assert len(w.plan_ms) == plans + 1
+    app.on_key(key("R"))
+    assert np.allclose(w.balls[1].pos, before[1])
+
+
+def state_of(w):
+    return w.t, w.robot.pos.tolist(), [(b.pos.tolist(), b.vel.tolist(), b.state) for b in w.balls]
+
+
+def test_r_restarts_the_robot_and_keeps_the_random_layout(app):
+    app.on_key(key("b"))
+    start = state_of(app.world)
+    for _ in range(2):          # works more than once
+        app.advance(1.0)
+        assert state_of(app.world) != start
+        app.on_key(key("r"))
+        assert state_of(app.world) == start
+
+
+@pytest.mark.parametrize("finish", [False, True])
+def test_r_after_randomizing_during_or_after_a_run(app, finish):
+    w = app.world
+    robot, old = w.robot.pos.copy(), w.balls[0].pos.copy()
+    app.advance(0.4)
+    w.balls[0].state = "collected"
+    while finish and not w.finished:
+        w.balls[1].pos = np.array([5.0, 139.0])     # out of the way, so it is never collected
+        app.advance(0.1)
+    app.on_key(key("b"))
+    new = w.balls[1].pos.copy()
+    app.on_key(key("r"))
+    assert w.t == 0 and not w.finished and np.allclose(w.robot.pos, robot)
+    assert np.allclose(w.balls[0].pos, old) and np.allclose(w.balls[1].pos, new)
+    assert all(b.state == "free" for b in w.balls) and w.plan is not None
+
+
+def test_r_keeps_mouse_edits_and_stepping_back_undoes_them(app):
+    first = state_of(app.world)
+    app.advance(0.4)
+    drag(app, (102, 102), (110, 60))
+    app.on_click(mouse(app, 20, 120))
+    app.on_click(mouse(app, 72, 72, button=3))
+    edited = [(b.id, b.pos.tolist()) for b in app.world.balls]
+    app.advance(0.4)
+    app.rewind(5)
+    app.on_key(key("r"))
+    assert app.world.t == 0 and [(b.id, b.pos.tolist()) for b in app.world.balls] == edited
+
+    app.on_key(key("R"))
+    assert state_of(app.world) == first
+    app.advance(0.4)
+    drag(app, (102, 102), (110, 60))
+    app.rewind(1)
+    app.on_key(key("r"))
+    assert state_of(app.world) == first

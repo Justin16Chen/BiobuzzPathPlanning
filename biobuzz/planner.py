@@ -372,7 +372,7 @@ class Planner:
         ids = list(ctx.tracks.keys())
         tracks = ctx.tracks
         dist, hypot, isfinite = self._dist, math.hypot, math.isfinite
-        conf_len = self.p.confidence_length
+        conf_len = self.p.confidence_scale
         half_va = 0.5 * v / a
         tx, ty = float(self.target[0]), float(self.target[1])
         still = {b: tr.at_xy(0.0) for b, tr in tracks.items() if not tr.moving}
@@ -823,7 +823,7 @@ class Planner:
             plan.contact_time[bid] = tt
             if kind == "collect" and held < self.robot.capacity:
                 held += 1
-                c = ctx.tracks[bid].confidence(tt, p.confidence_length)
+                c = ctx.tracks[bid].confidence(tt, p.confidence_scale)
                 conf_sum += c
                 got.add(bid)
                 plan.collected.append((bid, tt, c))
@@ -1091,7 +1091,7 @@ class Planner:
         out = []
         for tt, _, bid, kind in self._contacts(ctx, sm.xy, sm.heading, sm.t, sm.tangent * sm.v[:, None], omega):
             if kind == "collect" and len(out) < room:
-                out.append((bid, tt, tracks[bid].confidence(tt, self.p.confidence_length)))
+                out.append((bid, tt, tracks[bid].confidence(tt, self.p.confidence_scale)))
         return out
 
     def _maybe_free(self, ctx: _Ctx, order: tuple) -> list:

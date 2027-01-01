@@ -12,7 +12,9 @@ Keys:
     space   pause / resume
     right / left              step one sim step forwards / backwards (pauses)
     shift+right / shift+left  step 10 sim steps
-    r       restart the scenario      l       reload the JSON and replan this moment
+    r       back to the start of the run, keeping the ball edits
+    shift+r restart from the JSON's layout
+    l       reload the JSON and replan this moment
     g       refinement grid for the next ball (new window)
     t       turn path refinement on / off and replan (shown in the title)
     m       toggle the travel-time map
@@ -41,7 +43,7 @@ from . import config
 from . import geometry as geo
 from .planner import Planner
 from .config import INCHES_PER_METRE
-from .sim import World
+from .sim import SimBall, World
 
 ARROW_SECONDS = 0.5     # a ball's arrow shows how far it would roll in this time
 
@@ -374,7 +376,10 @@ class App:
         self.fig.canvas.mpl_connect("button_press_event", self.on_click)
         self.fig.canvas.mpl_connect("motion_notify_event", self.on_motion)
         self.fig.canvas.mpl_connect("button_release_event", self.on_release)
-        self.history = collections.deque(maxlen=6000)   # one snapshot per sim step, for stepping back
+        self.history = collections.deque(maxlen=6000)   # (snapshot, self.start) per sim step, for stepping back
+        self.start: dict = {}     # ball id -> (pos, vel) at the start of the run, edits included
+        self.keep_edit([b.id for b in self.world.balls])
+        self.rng = np.random.default_rng()      # for the randomize key; different every time
         self.drag_id = None       # ball being dragged; the sim holds still meanwhile
         self.drag_moved = False
         self.drag_vel = False     # this drag sets the ball's velocity instead of moving it
@@ -464,7 +469,7 @@ class App:
         for _ in range(steps):
             if self.world.finished:
                 break
-            self.history.append(self.world.snapshot())
+            self.history.append((self.world.snapshot(), self.start))
             if not self.world.step():
                 break
         if self.world.result is not before:
@@ -475,9 +480,26 @@ class App:
         for _ in range(steps):
             if not self.history:
                 break
-            self.world.restore(self.history.pop())
+            snap, self.start = self.history.pop()     # stepping back past an edit undoes it
+            self.world.restore(snap)
         if self.world.result is not before:
             self.overlay, self.selected = None, None
+
+    def keep_edit(self, ids) -> None:
+        """Carry an edit of these balls over to the layout the r key restores.
+        The other balls keep the place they had at the start of the run."""
+        now = {b.id: (b.pos.copy(), b.vel.copy()) for b in self.world.free_balls()}
+        start = {i: ball for i, ball in self.start.items() if i not in ids}
+        start.update((i, now[i]) for i in ids if i in now)      # not in now: removed
+        self.start = start
+
+    def back_to_start(self) -> None:
+        """The robot at its start position and the balls in their edited layout."""
+        w = self.world
+        self.history.clear()
+        w.reset()
+        w.balls = [SimBall(i, pos.copy(), vel.copy()) for i, (pos, vel) in sorted(self.start.items())]
+        w.replan()
 
     def tick(self) -> None:
         if not self.paused and not self.world.finished and self.drag_id is None:
@@ -507,9 +529,14 @@ class App:
             self.paused = True
             self.rewind(10 if "shift" in event.key else 1)
         elif event.key == "r":
+            self.back_to_start()
+            self.overlay, self.selected = None, None
+        elif event.key in ("R", "shift+r", "shift+R"):
             self.history.clear()
             w.reset()
             w.replan()
+            self.start = {}
+            self.keep_edit([b.id for b in w.balls])
             self.overlay, self.selected = None, None
         elif event.key == "l":
             try:
@@ -522,6 +549,14 @@ class App:
                 print("reload failed:", exc)
         elif event.key == "t":
             w.set_refine(not w.cfg.planner.refine)
+            self.overlay, self.selected = None, None
+        elif event.key == "b":
+            free = [b.id for b in w.free_balls()]
+            # collected balls are back at their old places after r
+            taken = [pos for i, (pos, _) in self.start.items() if i not in free]
+            if self.drag_id is not None or not w.randomize_balls(self.rng, taken):
+                return
+            self.keep_edit(free)
             self.overlay, self.selected = None, None
         elif event.key == "m":
             self.show_map = not self.show_map
@@ -546,15 +581,17 @@ class App:
         pos = (event.xdata, event.ydata)
         ball = w.ball_at(pos)
         if event.button == 3:
-            if ball is not None:
-                w.remove_ball(ball.id)
+            if ball is not None and w.remove_ball(ball.id):
+                self.keep_edit([ball.id])
         elif event.button == 1:
             if ball is not None:
                 self.drag_id, self.drag_moved, self.drag_vel = ball.id, False, self.v_held()
                 return
             if self.v_held():
                 return      # missed the ball: do not drop a new one
-            w.add_ball(pos)
+            ball = w.add_ball(pos)
+            if ball is not None:
+                self.keep_edit([ball.id])
         else:
             return
         self.overlay, self.selected = None, None
@@ -581,9 +618,10 @@ class App:
     def on_release(self, event) -> None:
         if self.drag_id is None:
             return
-        self.drag_id = None
+        ball_id, self.drag_id = self.drag_id, None
         if self.drag_moved:
             self.world.balls_edited()
+            self.keep_edit([ball_id])
             self.overlay, self.selected = None, None
             self.redraw()
 
