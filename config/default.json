@@ -29,8 +29,8 @@
   },
 
   "scenario": {
-    "start": {"x": 0.0, "y": -55.0, "heading_deg": 90.0},
-    "target": {"x": 0.0, "y": 55.0},
+    "start": {"x": -24.0, "y": -55.0, "heading_deg": 90.0},
+    "target": {"x": -24.0, "y": 55.0},
     "max_time": 9.0,
     "held": 0,
     "_balls": "Explicit list of {x, y, vx, vy}. If empty, balls are generated from 'random'.",
@@ -40,8 +40,12 @@
 
   "planner": {
     "strategy": "enumerate",
-    "_valid_collect_region": "The robot only aims for balls inside this box (two opposite corners, from the field centre). Its path may still leave it. null = whole field.",
-    "valid_collect_region": {"x1": -72.0, "y1": -72.0, "x2": 72.0, "y2": 72.0},
+    "_valid_collect_region": "The robot only aims for balls inside at least one of these boxes (two opposite corners each, from the field centre). Its path may still leave them. null = whole field, [] = no balls.",
+    "valid_collect_region": [
+      {"x1": -72.0, "y1": -72.0, "x2": -24.0, "y2": 72.0},
+      {"x1": -24.0, "y1": -72.0, "x2": 0.0, "y2": -24.0},
+      {"x1": -24.0, "y1": 24.0, "x2": 0.0, "y2": 72.0}
+    ],
     "grid_size": 6.0,
     "wall_margin": 1.5,
     "model_decel": 12.0,

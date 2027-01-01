@@ -7,7 +7,9 @@ import pytest
 
 matplotlib.use("Agg")
 
-from biobuzz.viewer import App  # noqa: E402
+from biobuzz import config  # noqa: E402
+from biobuzz.sim import World  # noqa: E402
+from biobuzz.viewer import App, draw_field_static  # noqa: E402
 
 
 @pytest.fixture
@@ -197,3 +199,39 @@ def test_r_keeps_mouse_edits_and_stepping_back_undoes_them(app):
     app.rewind(1)
     app.on_key(key("r"))
     assert state_of(app.world) == first
+
+
+def test_overlapping_region_boxes_are_shaded_once(raw):
+    import matplotlib.pyplot as plt
+    raw["field"]["walls"], raw["scenario"]["balls"] = [], []
+    raw["scenario"]["random"]["count"] = 0
+    raw["planner"]["valid_collect_region"] = [{"x1": -50, "y1": -30, "x2": 10, "y2": 30},
+                                              {"x1": 30, "y1": 20, "x2": -20, "y2": -20}]   # corners the other way round
+    fig, ax = plt.subplots()
+    draw_field_static(ax, World(config.from_dict(raw)))
+    fig.canvas.draw()
+    img = np.asarray(fig.canvas.buffer_rgba())
+
+    def colour(x, y):
+        px, py = ax.transData.transform((x + 72, y + 72))
+        return tuple(img[img.shape[0] - 1 - int(py), int(px)])
+    assert colour(-35, 0) == colour(-5, 0) == colour(20, 0) != colour(40, 0)
+    plt.close(fig)
+
+
+def test_each_leg_ahead_is_labelled_with_its_heading_style(app):
+    w = app.world
+
+    def labels():
+        return [a for a in app.moving if getattr(a, "get_text", str)() in ("lerp", "tangent")]
+    assert len(w.plan.leg_style) == len(w.plan.leg_ball)
+    assert [a.get_text() for a in labels()] == w.plan.leg_style
+    robot = max(a.get_zorder() for a in app.moving if a not in labels())
+    assert all(a.get_color() == "black" and a.get_zorder() > robot for a in labels())
+    w.plan.leg_style[0] = "tangent" if w.plan.leg_style[0] == "lerp" else "lerp"
+    assert w._frozen_leg() is None or w._frozen_leg().style == w.plan.leg_style[0]
+    while len(w.plan.order) > 0 and not w.finished:
+        app.advance(0.2)
+        assert len(w.plan.leg_style) == len(w.plan.leg_ball) == w.plan.samples.leg_idx[-1] + 1
+    app.redraw()
+    assert len(labels()) == 1

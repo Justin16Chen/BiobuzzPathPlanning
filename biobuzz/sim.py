@@ -304,7 +304,8 @@ class World:
             curve_t=np.concatenate([[ct0], sm.curve_t[rest]]),
             leg_idx=np.zeros(len(rest) + 1, dtype=int))
         last_curve = int(sm.curve_idx[rest[-1]])
-        return FrozenLeg(ball_id=ball_id, samples=frozen, curves=plan.curves[c0:last_curve + 1])
+        return FrozenLeg(ball_id=ball_id, samples=frozen, curves=plan.curves[c0:last_curve + 1],
+                         style=plan.leg_style[0])
 
     def replan(self) -> None:
         frozen = self._frozen_leg()

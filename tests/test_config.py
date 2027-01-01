@@ -79,7 +79,10 @@ def test_valid_collect_region(raw):
     assert config.from_dict(raw).planner.valid_collect_region is None
     # any two opposite corners, from the field centre
     raw["planner"]["valid_collect_region"] = {"x1": 10, "y1": -72, "x2": -72, "y2": 0}
-    assert config.from_dict(raw).planner.valid_collect_region == (0, 0, 82, 72)
-    del raw["planner"]["valid_collect_region"]["y2"]
+    assert config.from_dict(raw).planner.valid_collect_region == ((0, 0, 82, 72),)
+    raw["planner"]["valid_collect_region"] = [{"x1": 10, "y1": -72, "x2": -72, "y2": 0},
+                                              {"x1": 0, "y1": 0, "x2": 72, "y2": 72}]
+    assert config.from_dict(raw).planner.valid_collect_region == ((0, 0, 82, 72), (72, 72, 144, 144))
+    del raw["planner"]["valid_collect_region"][1]["y2"]
     with pytest.raises(ValueError, match="valid_collect_region"):
         config.from_dict(raw)

@@ -125,6 +125,7 @@ class Plan:
     curves: list = field(default_factory=list)
     curve_leg: list = field(default_factory=list)
     leg_ball: list = field(default_factory=list)    # ball id per leg, None for the target leg
+    leg_style: list = field(default_factory=list)   # how the heading turns on each leg: "lerp" (evenly) or "tangent"
     leg_end_time: list = field(default_factory=list)
     samples: Samples | None = None
     caps: dict | None = None
@@ -196,6 +197,7 @@ class FrozenLeg:
     curves: list
     conf: float = 1.0
     free: list = field(default_factory=list)   # other balls this leg collects: (ball id, time, confidence)
+    style: str = "lerp"                        # its entry in Plan.leg_style
 
     @property
     def count(self) -> int:
@@ -771,6 +773,7 @@ class Planner:
         heading = np.empty(len(s))
         h_cur = heads[0]
         first = 0
+        leg_style = []
         for j in range(k + 1):
             last_i = leg_last[j]
             h_next = h_cur + float(geo.wrap(heads[j + 1] - h_cur))
@@ -791,7 +794,9 @@ class Planner:
             rot_len = rot_b - rot_a
             goal = order[j] if j < k else None
             style = tune.get(goal)
-            if style is not None and style.face_path and rot_len > 1e-9:
+            follow = style is not None and style.face_path and rot_len > 1e-9
+            leg_style.append("tangent" if follow else "lerp")
+            if follow:
                 stopped = cusp[j - 1] if j > 0 else start_tan is None
                 heading[first:last_i + 1], h_next = self._face_path(
                     tan[first:last_i + 1], seg_s, h_cur, heads[j + 1] if j < k else None, rot_a, rot_b,
@@ -813,6 +818,7 @@ class Planner:
         plan.curves = curves
         plan.curve_leg = curve_leg
         plan.leg_ball = list(order) + [None]
+        plan.leg_style = leg_style
         plan.leg_end_time = [float(t[i]) for i in leg_last]
         plan.samples = Samples(xy=xy, tangent=tan, heading=heading, v=prof.v, t=t, s=s,
                                curve_idx=cidx, curve_t=ct, leg_idx=lidx)
@@ -1392,6 +1398,7 @@ class Planner:
         merged.curves = list(frozen.curves) + list(plan.curves)
         merged.curve_leg = [0] * len(frozen.curves) + [j + 1 for j in plan.curve_leg]
         merged.leg_ball = [frozen.ball_id] + list(plan.leg_ball)
+        merged.leg_style = [frozen.style] + list(plan.leg_style)
         merged.leg_end_time = [float(frozen.samples.t[-1])] + list(plan.leg_end_time)
         merged.samples = Samples.concat(frozen.samples, plan.samples)
         merged.frozen_curves = len(frozen.curves)

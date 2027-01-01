@@ -86,7 +86,8 @@ def order_label(order) -> str:
 # moves. The window redraws only the second part on most frames.
 # --------------------------------------------------------------------------
 def draw_field_static(ax, world: World, show_map: bool = False) -> None:
-    from matplotlib.patches import Rectangle
+    from matplotlib.patches import PathPatch, Rectangle
+    from matplotlib.path import Path
     cfg = world.cfg
     size = cfg.field.size
     grid = world.planner.grid
@@ -118,21 +119,24 @@ def draw_field_static(ax, world: World, show_map: bool = False) -> None:
         ax.add_patch(Rectangle((xmin, ymin), xmax - xmin, ymax - ymin, color=WALL, zorder=3))
 
     region = cfg.planner.valid_collect_region
-    if region is not None and max(region[:2]) <= 0 and min(region[2:]) >= size:
+    if region and any(max(box[:2]) <= 0 and min(box[2:]) >= size for box in region):
         region = None       # the whole field: nothing to show
-    if region is not None:
-        xmin, ymin, xmax, ymax = region
-        ax.add_patch(Rectangle((xmin, ymin), xmax - xmin, ymax - ymin, facecolor=REGION, alpha=0.3,
-                               lw=0, zorder=3.5))     # over the grid and walls, under everything else
+    if region:
+        # one shape made of all the boxes, so where they overlap is filled only once
+        boxes = Path.make_compound_path(*[Path([(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)], closed=True)
+                                          for x0, y0, x1, y1 in region])
+        ax.add_patch(PathPatch(boxes, facecolor=REGION, alpha=0.3, lw=0,
+                               zorder=3.5))     # over the grid and walls, under everything else
 
     target = world.planner.target
     ax.plot(*target, marker="*", ms=16, color=INK, zorder=4, linestyle="none")
     ax.annotate("target", target, xytext=(8, 8), textcoords="offset points", fontsize=8, color=INK)
 
     note = ("orange = ball (arrow = velocity, hatched = was knocked, dark ring = in the plan)\n"
-            "blue = robot and planned path, thick edge = collector")
-    if region is not None:
-        note += "    green box = valid collect region"
+            "blue = robot and planned path, thick edge = collector\n"
+            "lerp = heading turns evenly along the leg, tangent = heading follows the path")
+    if region:
+        note += "    green = valid collect region"
     if show_map:
         note += "    travel-time map: darker = longer to reach from the robot"
     ax.set_xlabel(note, fontsize=7, color=INK2)
@@ -153,6 +157,14 @@ def draw_field_moving(ax, world: World, overlay=None) -> list:
         sm = plan.samples
         ahead = sm.t >= tau
         out += ax.plot(sm.xy[ahead, 0], sm.xy[ahead, 1], color=BLUE, lw=2, zorder=5)
+        # how the heading turns on each leg, halfway along what is left of it
+        for j, style in enumerate(plan.leg_style):
+            part = np.flatnonzero(ahead & (sm.leg_idx == j))
+            if len(part) < 2:
+                continue
+            mid = 0.5 * (sm.s[part[0]] + sm.s[part[-1]])
+            spot = [float(np.interp(mid, sm.s, sm.xy[:, k])) for k in (0, 1)]
+            out.append(ax.annotate(style, spot, ha="center", va="center", fontsize=9, color="black", zorder=10))
         planned = {b: (i + 1, c) for i, (b, _, c) in enumerate(plan.collected)}
     if overlay is not None and overlay.samples is not None:
         out += ax.plot(overlay.samples.xy[:, 0], overlay.samples.xy[:, 1], color=AQUA, lw=2, ls="--", zorder=6)

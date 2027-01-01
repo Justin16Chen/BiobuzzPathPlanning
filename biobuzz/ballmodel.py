@@ -74,7 +74,7 @@ class BallTrack:
                  radius: float, restitution: float, horizon: float, stationary_speed: float = 0.5,
                  region: tuple | None = None):
         self.id = ball_id
-        self.region = region      # (xmin, ymin, xmax, ymax) where it may be picked up; None: anywhere
+        self.region = region      # (xmin, ymin, xmax, ymax) boxes where it may be picked up; None: anywhere
         self._xy = None
         self.pos0 = np.asarray(pos, dtype=float).copy()
         self.vel0 = np.asarray(vel, dtype=float).copy()
@@ -109,15 +109,13 @@ class BallTrack:
         if self.region is None:
             return True
         x, y = self.at_xy(t)
-        xmin, ymin, xmax, ymax = self.region
-        return xmin <= x <= xmax and ymin <= y <= ymax
+        return any(xmin <= x <= xmax and ymin <= y <= ymax for xmin, ymin, xmax, ymax in self.region)
 
     def ever_in_region(self) -> bool:
         """Is it predicted to be inside the valid collect region at any time?"""
         if self.region is None:
             return True
-        lo, hi = self.region[:2], self.region[2:]
-        return bool(((self.xy >= lo) & (self.xy <= hi)).all(axis=1).any())
+        return any(bool(((self.xy >= box[:2]) & (self.xy <= box[2:])).all(axis=1).any()) for box in self.region)
 
     def at(self, t) -> np.ndarray:
         """Position at time t (scalar -> (2,), array -> (n, 2)). Holds the last

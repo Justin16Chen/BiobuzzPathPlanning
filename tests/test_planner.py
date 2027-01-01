@@ -65,6 +65,15 @@ def test_only_aims_for_balls_in_the_region(make_cfg):
     assert all(set(row["order"]) <= {0} for row in res.rows)
 
 
+def test_region_can_be_several_boxes(make_cfg):
+    boxes = [{"x1": -72, "y1": 10, "x2": -10, "y2": 72}, {"x1": 10, "y1": -72, "x2": 72, "y2": -10}]
+    balls = [ball(0, 40, 100), ball(1, 110, 100), ball(2, 100, 40)]
+    for region, wanted in ((boxes, {0, 2}), (boxes[:1], {0}), ([], set())):
+        pl = Planner(make_cfg(walls=OPEN, target=(72, 125), **{"planner.valid_collect_region": region}))
+        plan = pl.plan(state(72, 20, 90), balls, 0, 20.0).plan
+        assert plan.valid and set(plan.order) == wanted
+
+
 def test_start_and_target_may_be_outside_the_region(make_cfg):
     pl = Planner(make_cfg(walls=OPEN, target=(120, 120), **{"planner.valid_collect_region": LEFT_HALF}))
     plan = pl.plan(state(120, 20, 90), [ball(0, 40, 70)], 0, 20.0).plan
